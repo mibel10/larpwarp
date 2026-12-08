@@ -14,8 +14,8 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
@@ -43,7 +43,7 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// program's key takes its own, [`cached`]), of the frozen v1 encoding identity, of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
@@ -58,7 +58,12 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        // Exact bytes used by the existing deployments' v1 cache identity.
+        // The read/write path can change without invalidating already translated
+        // shaders. If encode/decode changes format, change this schema identity
+        // and bump Translate::version.
+        let schema = include_str!("shader_cache_identity_v1.txt");
+        for source in larp_shader::sources().iter().copied().chain([schema]) {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -128,12 +133,12 @@ fn translation(
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out. Retain a successful translation for its first caller.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
-    ran: AtomicBool,
+    translated: Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -145,10 +150,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let encoded = encode(&shader);
+        *self.translated.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(encoded)
     }
 }
 
@@ -177,24 +183,31 @@ fn cached(
     let converter = Translate {
         id,
         translate,
-        ran: AtomicBool::new(false),
+        translated: Mutex::new(None),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let result = cache.get_or_convert(&converter, &input);
+        let fresh = converter.translated.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(shader) = fresh {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            if let Err(error) = result {
+                static WARNED: Once = Once::new();
+                WARNED.call_once(|| tracing::warn!(%error, "shader cache: could not save successful translation; using it in memory"));
+            } else {
+                tracing::trace!("shader cache: translated and cached without rereading");
+            }
+            return Ok(shader);
+        }
+        // An actual translation error is still an error. In particular, it
+        // must not be disguised as a successful conversion or a cache hit.
+        let path = result.map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
@@ -462,4 +475,35 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn cold_translation_survives_a_cache_write_failure_without_translating_twice() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-write-failure-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).unwrap();
+    let make = || HostShader {
+        stage: HwStage::Cs, dxil: vec![1, 2, 3], user_data: vec![], samplers: vec![],
+        static_samplers: vec![], root_cbvs: vec![], root_srvs: vec![], root_uavs: vec![],
+        root_indexed_views: vec![], half_views: vec![], half_accesses: 0,
+        lds_meetings: [0, 0], constant_reads: vec![], slot_views: vec![],
+    };
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let lookup = |container: &[u8]| cached(&cache, "shader.dxil", &[0; 32], false, false, &[0; 32],
+        container, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(make())
+        });
+    assert_eq!(lookup(b"working cache").unwrap().dxil, [1, 2, 3]);
+    assert_eq!(lookup(b"working cache").unwrap().dxil, [1, 2, 3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Leave Cache with a path which cannot be a directory on either OS.
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"not a directory").unwrap();
+    let result = lookup(b"cache write must fail");
+    std::fs::remove_file(&dir).unwrap();
+    assert_eq!(result.unwrap().dxil, [1, 2, 3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }

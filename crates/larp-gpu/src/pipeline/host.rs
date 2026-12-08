@@ -1359,6 +1359,18 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    // SAFETY: descriptor tables are built above from live boxed ranges
+    // and stay alive throughout root_signature.
+    let key = unsafe { root_description_key(params, samplers, compute) };
+    let bytes = root_serialized(key, || serialize_root(params, samplers, compute))?;
+    Ok((cached_root(device, &bytes)?, bytes.to_vec()))
+}
+
+fn serialize_root(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<Arc<[u8]>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1396,8 +1408,88 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        Ok(Arc::from(bytes))
     }
+}
+
+// All semantic fields of the description constructed by serialize_root,
+// using field values rather than pointer addresses or struct padding.
+// SAFETY: any nonempty table must point to its live descriptor ranges.
+unsafe fn root_description_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> Option<Vec<u32>> {
+    // Do not cache unusually large descriptions; still pass them unchanged
+    // to the DirectX serializer for its usual validation.
+    if params.len() > 64 || samplers.len() > 64 {
+        return None;
+    }
+    let mut key = Vec::with_capacity(3 + params.len() * 5 + samplers.len() * 13);
+    key.extend([u32::from(compute), params.len() as u32, samplers.len() as u32]);
+    for p in params {
+        key.extend([p.ParameterType.0 as u32, p.ShaderVisibility.0 as u32]);
+        match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                // SAFETY: matches the union discriminator and caller contract.
+                let table = unsafe { p.Anonymous.DescriptorTable };
+                let n = table.NumDescriptorRanges as usize;
+                key.push(table.NumDescriptorRanges);
+                if n == 0 { continue; }
+                if n > 64 || table.pDescriptorRanges.is_null() { return None; }
+                // SAFETY: caller holds exactly this live range array.
+                for range in unsafe { std::slice::from_raw_parts(table.pDescriptorRanges, n) } {
+                    key.extend([
+                        range.RangeType.0 as u32, range.NumDescriptors, range.BaseShaderRegister,
+                        range.RegisterSpace, range.Flags.0 as u32, range.OffsetInDescriptorsFromTableStart,
+                    ]);
+                }
+            }
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                // SAFETY: matches the union discriminator.
+                let c = unsafe { p.Anonymous.Constants };
+                key.extend([c.ShaderRegister, c.RegisterSpace, c.Num32BitValues]);
+            }
+            D3D12_ROOT_PARAMETER_TYPE_CBV | D3D12_ROOT_PARAMETER_TYPE_SRV | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                // SAFETY: matches the union discriminator.
+                let d = unsafe { p.Anonymous.Descriptor };
+                key.extend([d.ShaderRegister, d.RegisterSpace, d.Flags.0 as u32]);
+            }
+            _ => return None,
+        }
+    }
+    for s in samplers {
+        key.extend([
+            s.Filter.0 as u32, s.AddressU.0 as u32, s.AddressV.0 as u32, s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(), s.MaxAnisotropy, s.ComparisonFunc.0 as u32, s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(), s.MaxLOD.to_bits(), s.ShaderRegister, s.RegisterSpace, s.ShaderVisibility.0 as u32,
+        ]);
+    }
+    Some(key)
+}
+
+fn root_serialized(
+    key: Option<Vec<u32>>,
+    serialize: impl FnOnce() -> windows::core::Result<Arc<[u8]>>,
+) -> windows::core::Result<Arc<[u8]>> {
+    // Serialized bytes, unlike the ID3D12RootSignature below, are not
+    // device-bound. Limit this extra process cache on low-memory systems.
+    const MAX_DESCRIPTIONS: usize = 512;
+    type Descriptions = HashMap<Vec<u32>, Arc<[u8]>>;
+    static DESCRIPTIONS: LazyLock<RwLock<Descriptions>> = LazyLock::new(Default::default);
+    let Some(key) = key else { return serialize() };
+    if let Some(bytes) = DESCRIPTIONS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(bytes.clone());
+    }
+    let bytes = serialize()?;
+    let mut entries = DESCRIPTIONS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(other) = entries.get(&key) {
+        return Ok(other.clone());
+    }
+    if entries.len() < MAX_DESCRIPTIONS {
+        entries.insert(key, bytes.clone());
+    }
+    Ok(bytes)
 }
 
 /// A root signature shared by every host pipeline whose serialized root
@@ -1441,6 +1533,36 @@ fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn serialized_root_cache_is_keyed_by_values_not_addresses() {
+        let a = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, BaseShaderRegister: 17,
+            ..Default::default()
+        };
+        let b = a;
+        let table = |range: &D3D12_DESCRIPTOR_RANGE1| D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1, pDescriptorRanges: range,
+            }},
+        };
+        let params_a = [table(&a)];
+        let params_b = [table(&b)];
+        // SAFETY: all range values are live for the key calls.
+        let ka = unsafe { root_description_key(&params_a, &[], false) };
+        let kb = unsafe { root_description_key(&params_b, &[], false) };
+        let compute = unsafe { root_description_key(&params_b, &[], true) };
+        let moved = D3D12_DESCRIPTOR_RANGE1 { BaseShaderRegister: 18, ..b };
+        let different = unsafe { root_description_key(&[table(&moved)], &[], false) };
+        assert_eq!(ka, kb);
+        assert_ne!(kb, compute);
+        assert_ne!(kb, different);
+        let bytes = root_serialized(ka, || Ok(Arc::from([0x64u8, 0x58]))).unwrap();
+        let reused = root_serialized(kb, || panic!("equivalent layout serialized twice")).unwrap();
+        assert!(Arc::ptr_eq(&bytes, &reused));
+    }
 
     #[test]
     fn borrowed_code_names_blobs_as_copied_code_did() {
