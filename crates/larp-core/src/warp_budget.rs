@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub pipeline_workers: usize,
+    pub pipeline_blob_queue_bytes: u64,
     pub storage_workers: usize,
     pub staging_bytes: u64,
 }
@@ -25,11 +26,13 @@ fn for_config(warp: Option<&OsStr>, ram_gib: Option<u64>) -> Option<Budget> {
         // 4 GiB laptop may report 3 here. Treat a failed query conservatively.
         None | Some(0..=4) => Some(Budget {
             pipeline_workers: 1,
+            pipeline_blob_queue_bytes: 32 << 20,
             storage_workers: 1,
             staging_bytes: 16 << 20,
         }),
         Some(5..=8) => Some(Budget {
             pipeline_workers: 2,
+            pipeline_blob_queue_bytes: 64 << 20,
             storage_workers: 2,
             staging_bytes: 32 << 20,
         }),
@@ -47,8 +50,8 @@ mod tests {
             for ram in [None, Some(3), Some(4)] {
                 let b = for_config(Some(OsStr::new(mode)), ram).unwrap();
                 assert_eq!(
-                    (b.pipeline_workers, b.storage_workers, b.staging_bytes),
-                    (1, 1, 16 << 20)
+                    (b.pipeline_workers, b.pipeline_blob_queue_bytes, b.storage_workers, b.staging_bytes),
+                    (1, 32 << 20, 1, 16 << 20)
                 );
             }
         }
@@ -64,10 +67,11 @@ mod tests {
         assert_eq!(
             (
                 medium.pipeline_workers,
+                medium.pipeline_blob_queue_bytes,
                 medium.storage_workers,
                 medium.staging_bytes
             ),
-            (2, 2, 32 << 20)
+            (2, 64 << 20, 2, 32 << 20)
         );
     }
 }

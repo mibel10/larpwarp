@@ -49,6 +49,10 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+#[path = "blobs/write_budget.rs"]
+mod write_budget;
+use write_budget::{Permit, Usage, WriteBudget};
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -106,6 +110,8 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// Bounds the disk writer's queued and active payloads on low-memory WARP.
+    write_budget: Option<Arc<WriteBudget>>,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -174,7 +180,7 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, write_budget: None }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -203,8 +209,15 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope, retained_cap_now());
+        let mut store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
+            if native.is_some()
+                && let Some(budget) = larp_core::warp_budget::from_environment(super::make::total_ram_gib())
+            {
+                let limit = budget.pipeline_blob_queue_bytes;
+                store.write_budget = Some(Arc::new(WriteBudget::new(limit)));
+                tracing::info!(queue_limit_mib = limit >> 20, "WARP pipeline blob writer budget");
+            }
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
@@ -820,7 +833,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+        permit: Option<Permit>,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -828,12 +848,14 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let permit = store.write_budget.as_ref().map(|budget| budget.reserve(blob.len() as u64));
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -842,6 +864,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         name: name.to_owned(),
         blob,
         replace,
+        permit,
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
@@ -857,6 +880,11 @@ pub(crate) fn queued_writes() -> u64 {
 /// the start.
 pub(crate) fn queue_peak() -> u64 {
     COUNTS.queue_peak.load(Relaxed)
+}
+
+/// Queue bytes and wait totals for low-memory WARP.
+pub(super) fn writer_usage() -> Option<Usage> {
+    Some(store()?.write_budget.as_ref()?.usage())
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
@@ -882,9 +910,11 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
+                    Job::Entry { dir, pending, name, blob, replace, permit } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
+                        drop(blob);
+                        drop(permit);
                     }
                     Job::Created => {
                         save_created();

@@ -1630,17 +1630,40 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
-        let mut last_commit_sample = Instant::now();
+        let began = Instant::now();
+        let mut last_commit_sample = began;
         let mut commit_warning_active = false;
+        let low_ram_warp = larp_core::warp_budget::from_environment(total_ram_gib()).is_some();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+            let sample_warp = low_ram_warp && WAITING.load(Ordering::Relaxed) > 0;
+            if (sample_warp || keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
+                let commit = SystemCommit::sample();
+                if sample_warp {
+                    let writer = super::blobs::writer_usage().unwrap_or_default();
+                    tracing::info!(
+                        elapsed_ms = began.elapsed().as_millis() as u64,
+                        waiting = WAITING.load(Ordering::Relaxed),
+                        finished = FINISHED.load(Ordering::Relaxed),
+                        compiled = super::blobs::MADE.load(Ordering::Relaxed),
+                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        physical_available_mib = ?crate::host::available_physical_ram().map(|bytes| bytes >> 20),
+                        commit_available_mib = ?commit.as_ref().map(|commit| commit.headroom() >> 20),
+                        blob_writer_bytes = writer.bytes,
+                        blob_writer_peak_bytes = writer.peak,
+                        blob_writer_waits = writer.waits,
+                        blob_writer_wait_ms = writer.waited.as_millis() as u64,
+                        "WARP pipeline progress"
+                    );
+                }
+                if let Some(commit) = commit {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
                         if low && !commit_warning_active {
@@ -1658,7 +1681,9 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            let skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(batch_skipped_from);
+            let cached = loaded + skipped;
+            let loading_cache = cached > 0 && cached >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
@@ -1671,8 +1696,10 @@ fn progress() {
                     // made" line: they run past the wall time with workers
                     // side by side.
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                    let writer = super::blobs::writer_usage().unwrap_or_default();
                     tracing::info!(
                         made,
+                        elapsed_ms = began.elapsed().as_millis() as u64,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1683,6 +1710,9 @@ fn progress() {
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = super::blobs::queue_peak(),
+                        blob_writer_peak_bytes = writer.peak,
+                        blob_writer_waits = writer.waits,
+                        blob_writer_wait_ms = writer.waited.as_millis() as u64,
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
@@ -1702,6 +1732,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1969,7 +2000,7 @@ fn worker_count() -> (usize, usize) {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(super) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
