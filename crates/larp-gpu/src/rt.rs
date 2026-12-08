@@ -3411,7 +3411,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = rehydrate_scratch(scratch_len) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3422,7 +3422,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         Some(scratch)
     };
     // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let base = scratch.as_ref().and_then(|s| s.resource.as_ref()).map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
@@ -3461,11 +3461,65 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some(scratch) = scratch {
+        if scratch.recycle {
+            // HostList clears held objects only after all its submissions retire.
+            l.hold(Box::new(scratch));
+        } else if let Some(resource) = scratch.resource.as_ref() {
+            l.keep(resource);
+        }
     }
     drop(jobs);
     passes
+}
+
+// Retain at most one idle WARP rehydrate scratch buffer. In-flight lists
+// own separate leases; they cannot take the same resource concurrently.
+const WARP_IDLE_RT_SCRATCH_LIMIT: u64 = 8 << 20;
+static WARP_IDLE_RT_SCRATCH: std::sync::Mutex<Option<(u64, ID3D12Resource)>> = std::sync::Mutex::new(None);
+
+struct RehydrateScratch {
+    resource: Option<ID3D12Resource>,
+    bytes: u64,
+    recycle: bool,
+}
+
+impl Drop for RehydrateScratch {
+    fn drop(&mut self) {
+        if !self.recycle || crate::warp_memory::under_pressure() {
+            return;
+        }
+        if let Ok(mut idle) = WARP_IDLE_RT_SCRATCH.try_lock() {
+            if idle.as_ref().is_none_or(|(bytes, _)| *bytes < self.bytes) {
+                if let Some(resource) = self.resource.take() {
+                    *idle = Some((self.bytes, resource));
+                }
+            }
+        }
+    }
+}
+
+fn rehydrate_scratch(bytes: u64) -> Option<RehydrateScratch> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        larp_core::switch::on("LARP_WARP_RT_SCRATCH_REUSE")
+            && matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled"))
+    });
+    let low = enabled && crate::warp_memory::under_pressure();
+    let recycle = enabled && !low && bytes <= WARP_IDLE_RT_SCRATCH_LIMIT;
+    if enabled && let Ok(mut idle) = WARP_IDLE_RT_SCRATCH.try_lock() {
+        if low {
+            drop(idle.take());
+        } else if recycle && idle.as_ref().is_some_and(|(size, _)| *size >= bytes) {
+            if let Some((size, resource)) = idle.take() {
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| tracing::info!(size, "WARP: reused retired ray-tracing scratch"));
+                return Some(RehydrateScratch { resource: Some(resource), bytes: size, recycle: true });
+            }
+        }
+    }
+    let resource = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    Some(RehydrateScratch { resource: Some(resource), bytes, recycle })
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
