@@ -14,7 +14,10 @@ claim. Nothing changes System32 or the installed GPU driver.
 The probe uses the same device selection and capability checks as the game path,
 but does not start the game, create a window or submit a frame. It verifies the
 software adapter and the DLL paths actually loaded, queries the shader model,
-and preserves D3D12 enhanced-barrier, Device10 and CommandList7 requirements.
+and verifies D3D12 enhanced barriers, Device10, CommandList7, barycentrics,
+mesh shaders and the DXR tier. A failed capability query is not a pass. Normal
+WARP startup preloads the selected DLL before mods and reports failure before
+title code runs. NVIDIA Streamline frame generation is not supported in WARP mode.
 Success prints `warp_probe=passed title_executed=false`.
 For system WARP, use `$env:LARP_WARP='system'`; add `$env:LARP_AGILITY='0'` to also
 use the system D3D12 runtime. Don't expect an old runtime to pass the checks.

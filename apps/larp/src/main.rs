@@ -262,6 +262,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            let warp = execute && larp_gpu::prepare_warp_launch()?;
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -272,7 +273,7 @@ fn main() -> Result<()> {
             let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
-            let heap = nvprofile::query_heap_mb(&own);
+            let heap = if warp { None } else { nvprofile::query_heap_mb(&own) };
             #[cfg(not(windows))]
             let heap = None;
             larp_hle::settings::shader_heap_is(heap);
@@ -280,7 +281,9 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                if !warp {
+                    advisor::check(heap);
+                }
                 mods::load_all(host);
             }
             run::run(

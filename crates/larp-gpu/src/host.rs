@@ -2516,6 +2516,7 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
+static HOST_INIT_ERROR: OnceLock<windows::core::Error> = OnceLock::new();
 
 pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
     cell.get().and_then(Option::as_ref)
@@ -2541,10 +2542,28 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            let _ = HOST_INIT_ERROR.set(e);
             None
         }
     })
     .as_ref()
+}
+
+/// Load an explicitly requested WARP before title-side mods or driver hooks.
+pub fn prepare_warp_launch() -> windows::core::Result<bool> {
+    Ok(crate::warp::prepare()?.is_some())
+}
+
+/// Make an invalid WARP configuration a launch error rather than a silent
+/// device-less run. Call after reserving the title's low address space.
+pub fn require_warp_host() -> windows::core::Result<()> {
+    if !crate::warp::requested()? {
+        return Ok(());
+    }
+    if host().is_some() {
+        return Ok(());
+    }
+    Err(HOST_INIT_ERROR.get().cloned().unwrap_or_else(windows::core::Error::empty))
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -3084,13 +3103,16 @@ fn headless_adapters_are_named_by_their_description() {
 
 fn create() -> windows::core::Result<Host> {
     let warp = crate::warp::prepare()?;
+    if warp.is_some() {
+        reject_warp_streamline()?;
+    }
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
     crate::pix::load();
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
-    crate::aftermath::enable();
+    if warp.is_none() { crate::aftermath::enable(); }
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
@@ -3164,7 +3186,7 @@ fn create() -> windows::core::Result<Host> {
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
-        crate::aftermath::initialize(&device);
+        if warp.is_none() { crate::aftermath::initialize(&device); }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -3249,6 +3271,7 @@ unsafe fn create_host_device(warp: Option<&crate::warp::Runtime>) -> windows::co
     if let Some(warp) = warp {
         let device = warp.device()?;
         enhanced_barriers(&device)?;
+        validate_warp_title_caps(&device)?;
         return Ok(device);
     }
     let mut last_err: Option<windows::core::Error> = None;
@@ -3326,6 +3349,65 @@ unsafe fn create_host_device(warp: Option<&crate::warp::Runtime>) -> windows::co
     Ok(device)
 }
 
+/// Both warp-info and gameplay use this check. The original host's capability
+/// probes used to run only inside host(), allowing warp-info to pass for a
+/// device that the title renderer would reject.
+fn validate_warp_title_caps(device: &ID3D12Device) -> windows::core::Result<()> {
+    validate_warp_caps(
+        barycentrics_supported(device),
+        mesh_shaders_supported(device),
+        raytracing_tier(device),
+        larp_core::switch::on("LARP_ALLOW_NO_RT"),
+    )
+}
+
+fn validate_warp_caps(bary: Option<bool>, mesh: Option<bool>, rt: Option<i32>, allow_no_rt: bool) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+    let reject = |message: &str| windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, message);
+    match required_shader_caps(bary, mesh) {
+        RequiredShaderCaps::Supported => (),
+        RequiredShaderCaps::Refused { missing_barycentrics, missing_mesh_shaders } => {
+            return Err(reject(&format!("WARP lacks {}, required for title startup",
+                shader_cap_names(missing_barycentrics, missing_mesh_shaders))));
+        }
+        RequiredShaderCaps::Unknown { barycentrics_unknown, mesh_shaders_unknown } => {
+            return Err(reject(&format!("could not verify {} on WARP",
+                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown))));
+        }
+    }
+    match ray_queries(rt, allow_no_rt) {
+        RayQueries::Supported => (),
+        RayQueries::Partial => tracing::warn!("WARP DXR tier 1.0: full ray-traced lighting is not supported"),
+        RayQueries::AllowedWithout => tracing::warn!("WARP DXR is unavailable; the existing no-RT option is enabled"),
+        RayQueries::Unknown => return Err(reject("could not verify DXR tier on WARP")),
+        RayQueries::Refused => return Err(reject("WARP has no DirectX ray tracing (DXR); normal LARP 3D startup requires it")),
+    }
+    tracing::info!(?bary, ?mesh, dxr_tier = ?rt, "WARP title capability gates checked");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn warp_probe_does_not_treat_missing_or_unknown_features_as_success() {
+    let dxr = D3D12_RAYTRACING_TIER_1_1.0;
+    assert!(validate_warp_caps(Some(true), Some(true), Some(dxr), false).is_ok());
+    assert!(validate_warp_caps(None, Some(true), Some(dxr), false).is_err());
+    assert!(validate_warp_caps(Some(true), Some(false), Some(dxr), true).is_err());
+    assert!(validate_warp_caps(Some(true), Some(true), None, true).is_err());
+    assert!(validate_warp_caps(Some(true), Some(true), Some(0), false).is_err());
+    assert!(validate_warp_caps(Some(true), Some(true), Some(0), true).is_ok());
+}
+
+fn reject_warp_streamline() -> windows::core::Result<()> {
+    if crate::slfg::backend_streamline() {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_INVALIDARG,
+            "Streamline frame generation is not supported with WARP; disable LARP_FG_BACKEND=streamline and the MFG unlocker",
+        ));
+    }
+    Ok(())
+}
+
 /// Probe the same WARP device selection and feature gates used by the title
 /// renderer, without opening game files or creating a presentation window.
 pub fn warp_info() -> windows::core::Result<()> {
@@ -3333,6 +3415,7 @@ pub fn warp_info() -> windows::core::Result<()> {
         windows::Win32::Foundation::E_INVALIDARG,
         "set LARP_WARP=1 (bundled) or LARP_WARP=system before warp-info",
     ))?;
+    reject_warp_streamline()?;
     // SAFETY: the runtime was prepared in this process before D3D12 creation.
     let _device = unsafe { create_host_device(Some(&warp)) }?;
     println!("warp_probe=passed title_executed=false");

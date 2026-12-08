@@ -28,11 +28,18 @@ pub(crate) struct Runtime {
     core: Option<PathBuf>,
 }
 
+pub(crate) fn requested() -> Result<bool> {
+    Ok(mode(std::env::var_os("LARP_WARP").as_deref())?.is_some())
+}
+
 pub(crate) fn prepare() -> Result<Option<Runtime>> {
     let value = std::env::var_os("LARP_WARP");
     let Some(mode) = mode(value.as_deref())? else {
         return Ok(None);
     };
+    if super::host::on_wine() {
+        return Err(error("LARP_WARP uses native Windows Direct3D; Wine/Proton is not supported"));
+    }
     let (warp, core) = match mode {
         Mode::Bundled => {
             let exe = std::env::current_exe()
