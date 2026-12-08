@@ -6,6 +6,9 @@ param(
     [ValidateSet('360p','540p','720p')][string]$Resolucao,
     [ValidateSet('Leve','Completo','Personalizado')][string]$Perfil,
     [ValidateSet('Geometria','Texturas','Sombras','Efeitos','Agua')][string[]]$Ajustes = @(),
+    [switch]$RtMin,
+    [switch]$UltraLeve,
+    [switch]$FilasSimples,
     [switch]$MostrarConfiguracao
 )
 $ErrorActionPreference = 'Stop'
@@ -28,7 +31,7 @@ $interactive = -not $LarpExe -and -not $JogoExe -and -not $MostrarConfiguracao
 $names = @('Geometria','Texturas','Sombras','Efeitos','Agua')
 $groups = @{ Geometria='geometry'; Texturas='textures'; Sombras='shadows'; Efeitos='effects'; Agua='water' }
 if (-not $Resolucao) {
-    $Resolucao = if ($interactive) { Read-Menu 'Resolucao de saida (360p e 540p exigem a versao 1.0.2.1):' @('360p','540p','720p') 2 } else { '720p' }
+    $Resolucao = if ($interactive) { Read-Menu 'Saida (720p recomendado; 540p e 360p experimentais):' @('360p','540p','720p') 3 } else { '720p' }
 }
 if (-not $Perfil) {
     $Perfil = if ($interactive) { Read-Menu 'Perfil grafico:' @('Leve','Completo','Personalizado') 2 } else { 'Leve' }
@@ -42,10 +45,15 @@ if ($interactive -and $Perfil -eq 'Personalizado' -and -not $PSBoundParameters.C
     })
 }
 if ($Perfil -eq 'Completo') { $Ajustes = $names }
-$groupValue = ($Ajustes | ForEach-Object { $groups[$_] } | Select-Object -Unique) -join ','
+$selectedGroups = @($Ajustes | ForEach-Object { $groups[$_] })
+if ($RtMin) { $selectedGroups += 'rt-min' }
+if ($UltraLeve) { $selectedGroups += 'ultra-low-post' }
+if ($FilasSimples) { $selectedGroups += 'single-queue' }
+$groupValue = ($selectedGroups | Select-Object -Unique) -join ','
 # Child-process settings only. The stock WARP and D3D12 capability checks stay active.
 $profile = @{
     LARP_WARP = '1'
+    LARP_ALLOW_NO_RT = $null
     LARP_RESOLUTION = $Resolucao
     LARP_NATIVE_OUTPUT = $null
     LARP_NATIVE_SIZE = $null

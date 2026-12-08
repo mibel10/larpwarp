@@ -591,7 +591,7 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn legacy_half_scene() -> bool {
-    std::env::var("LARP_LEGACY_GRAPHICS").is_ok_and(|raw| legacy_graphics::parse(&raw).value("scaling_mode").is_some())
+    legacy_graphics::from_environment().value("scaling_mode").is_some()
 }
 
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -649,8 +649,7 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
-    let legacy = std::env::var("LARP_LEGACY_GRAPHICS").unwrap_or_default();
-    let legacy = legacy_graphics::parse(&legacy);
+    let legacy = legacy_graphics::from_environment();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {

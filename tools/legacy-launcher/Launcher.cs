@@ -35,7 +35,8 @@ internal static class Launcher
     internal static ProcessStartInfo Build(string engine, string game, string output, bool half,
                                           bool adaptive, bool compactHud, IEnumerable<string> selected, bool preload, bool probe,
                                           bool stockThreads = false, bool textureCache = false, bool copyMemo = false, bool reuseRt = false,
-                                          bool stagedMenu = false, bool hddBatch = true, bool avoidHistory = false)
+                                          bool stagedMenu = false, bool hddBatch = true, bool avoidHistory = false,
+                                          bool rtMin = false, bool lowPost = false, bool singleQueue = false)
     {
         if (output != "360p" && output != "540p" && output != "720p")
             throw new ArgumentException("Resolução inválida.");
@@ -86,6 +87,9 @@ internal static class Launcher
         var approved = new List<string>();
         foreach (string g in Groups) if (choices.Contains(g)) approved.Add(g);
         if (half) approved.Add("render-half");
+        if (rtMin) approved.Add("rt-min");
+        if (lowPost) approved.Add("ultra-low-post");
+        if (singleQueue) approved.Add("single-queue");
         env["LARP_LEGACY_GRAPHICS"] = string.Join(",", approved.ToArray());
         env["LARP_TEXTURE_DETAIL"] = choices.Contains("textures") ? "2" : "0";
         if (choices.Contains("textures")) env["LARP_KEPT_MIPS_MB"] = "32";
@@ -160,6 +164,16 @@ internal static class Launcher
         var warmLean = Build(engine, game, "720p", false, true, false, Groups, true, false, avoidHistory: true);
         if (lean.EnvironmentVariables["LARP_WARP_NO_HISTORY_WARMUP"] != "1" ||
             warmLean.EnvironmentVariables["LARP_WARP_NO_HISTORY_WARMUP"] != "0") return 12;
+        Environment.SetEnvironmentVariable("LARP_ALLOW_NO_RT", "1");
+        var rt = Build(engine, game, "720p", false, true, false, new string[0], false, false, rtMin: true);
+        var post = Build(engine, game, "720p", false, true, false, new string[0], false, false, lowPost: true);
+        var queues = Build(engine, game, "720p", false, true, false, new string[0], false, false, singleQueue: true);
+        Environment.SetEnvironmentVariable("LARP_ALLOW_NO_RT", null);
+        if (rt.EnvironmentVariables["LARP_LEGACY_GRAPHICS"] != "rt-min" ||
+            rt.EnvironmentVariables["LARP_RESOLUTION"] != "720p" ||
+            rt.EnvironmentVariables["LARP_ALLOW_NO_RT"] != null ||
+            post.EnvironmentVariables["LARP_LEGACY_GRAPHICS"] != "ultra-low-post" ||
+            queues.EnvironmentVariables["LARP_LEGACY_GRAPHICS"] != "single-queue") return 13;
         using (var test = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--self-test-wait") {
             UseShellExecute = false, CreateNoWindow = true
         })) {
@@ -186,6 +200,9 @@ internal sealed class LauncherWindow : Form
     private readonly CheckBox stagedMenu = new CheckBox();
     private readonly CheckBox hddBatch = new CheckBox();
     private readonly CheckBox avoidHistory = new CheckBox();
+    private readonly CheckBox rtMin = new CheckBox();
+    private readonly CheckBox lowPost = new CheckBox();
+    private readonly CheckBox singleQueue = new CheckBox();
     private readonly CheckedListBox groups = new CheckedListBox();
     private readonly Button play = new Button();
     private readonly Button warm = new Button();
@@ -291,7 +308,16 @@ internal sealed class LauncherWindow : Form
             loading.Controls.Add(option);
         }
         stack.Controls.Add(loading);
-        stack.Controls.Add(LabelOf("DXR: obrigatório. Não há modo raster sem ray tracing validado."));
+        var ultra = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+        rtMin.Text = "Sombras RT no mínimo";
+        lowPost.Text = "Efeitos ultra-leves (sem TAA)";
+        singleQueue.Text = "Desligar filas extras do jogo";
+        foreach (CheckBox option in new[] {rtMin, lowPost, singleQueue}) {
+            option.AutoSize = true;
+            ultra.Controls.Add(option);
+        }
+        stack.Controls.Add(ultra);
+        stack.Controls.Add(LabelOf("Ajustes experimentais separados. DXR continua obrigatório."));
         var row = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
         foreach (Button b in new[] {play, warm, probe, stop}) { b.AutoSize = true; b.MinimumSize = new Size(96, 30); row.Controls.Add(b); }
         play.Text = "Jogar"; warm.Text = "Preparar shaders"; probe.Text = "Verificar WARP";
@@ -380,7 +406,8 @@ internal sealed class LauncherWindow : Form
             foreach (int i in groups.CheckedIndices) selected.Add(Launcher.Groups[i]);
             var info = Launcher.Build(engine, path, (string)output.SelectedItem,
                 half.Enabled && half.Checked, adaptive.Checked, compact.Checked, selected, preload, check,
-                stockThreads.Checked, textureCache.Checked, copyMemo.Checked, reuseRt.Checked, stagedMenu.Checked, hddBatch.Checked, avoidHistory.Checked);
+                stockThreads.Checked, textureCache.Checked, copyMemo.Checked, reuseRt.Checked, stagedMenu.Checked, hddBatch.Checked, avoidHistory.Checked,
+                rtMin.Checked, lowPost.Checked, singleQueue.Checked);
             busy = true; stopRequested = false; play.Enabled = warm.Enabled = probe.Enabled = false;
             log.Clear();
             status.Text = check ? "Verificando dispositivo WARP…" : preload ? "Preparando shaders conhecidos…" : "LARP em execução…";
