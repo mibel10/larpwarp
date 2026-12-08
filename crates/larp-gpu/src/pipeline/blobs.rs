@@ -305,9 +305,27 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
+/// Keeps using compatible files on disk, but skips materializing new PSO
+/// blobs and writing new warmup history for a regular WARP launch.
+pub(super) fn pipeline_cache_read_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = larp_core::switch::on("LARP_WARP_PIPELINE_READ_ONLY")
+            && matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled" | "system"))
+            && !larp_core::switch::on("LARP_PRELOAD");
+        if enabled {
+            tracing::info!("WARP pipeline cache: read only (PSO blobs and warmup history)");
+        }
+        enabled
+    })
+}
+
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    if pipeline_cache_read_only() {
+        return;
+    }
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -797,7 +815,7 @@ fn pipeline_in<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let Some(store) = store else { return Ok(pso) };
+    let Some(store) = store.filter(|_| !pipeline_cache_read_only()) else { return Ok(pso) };
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);
@@ -1023,6 +1041,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
+    if pipeline_cache_read_only() {
+        return;
+    }
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();

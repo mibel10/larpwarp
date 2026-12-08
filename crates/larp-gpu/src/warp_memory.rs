@@ -4,16 +4,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 const MIB: u64 = 1 << 20;
-const ENTER: u64 = 384 * MIB;
-const RECOVER: u64 = 640 * MIB;
+#[derive(Clone, Copy)]
+struct Memory {
+    total: u64,
+    available: u64,
+}
 
-fn pressured(previous: bool, available: Option<u64>) -> bool {
-    // A transient failed query should not cause the cache to grow.
-    available.map_or(previous, |bytes| {
-        if previous {
-            bytes < RECOVER
+fn pressured(previous: bool, memory: Option<Memory>) -> bool {
+    // Retain the state if a transient query fails.
+    memory.map_or(previous, |memory| {
+        let (enter, recover) = if memory.total <= 4096 * MIB {
+            (512 * MIB, 768 * MIB)
         } else {
-            bytes <= ENTER
+            (384 * MIB, 640 * MIB)
+        };
+        if previous {
+            memory.available < recover
+        } else {
+            memory.available <= enter
         }
     })
 }
@@ -51,7 +59,7 @@ pub fn under_pressure() -> bool {
 }
 
 #[cfg(windows)]
-fn headroom() -> Option<u64> {
+fn headroom() -> Option<Memory> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -59,11 +67,14 @@ fn headroom() -> Option<u64> {
     };
     // SAFETY: the initialized buffer is valid for the call.
     (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0)
-        .then(|| memory.ullAvailPhys.min(memory.ullAvailPageFile))
+        .then(|| Memory {
+            total: memory.ullTotalPhys,
+            available: memory.ullAvailPhys.min(memory.ullAvailPageFile),
+        })
 }
 
 #[cfg(not(windows))]
-fn headroom() -> Option<u64> {
+fn headroom() -> Option<Memory> {
     None
 }
 
@@ -72,10 +83,21 @@ mod tests {
     use super::*;
     #[test]
     fn pressure_does_not_flap_between_thresholds() {
-        assert!(pressured(false, Some(384 * MIB)));
-        assert!(!pressured(false, Some(500 * MIB)));
-        assert!(pressured(true, Some(500 * MIB)));
+        let memory = |mb| Some(Memory { total: 8192 * MIB, available: mb * MIB });
+        assert!(pressured(false, memory(384)));
+        assert!(!pressured(false, memory(500)));
+        assert!(pressured(true, memory(500)));
         assert!(pressured(true, None));
-        assert!(!pressured(true, Some(640 * MIB)));
+        assert!(!pressured(true, memory(640)));
+    }
+
+    #[test]
+    fn four_gib_enters_pressure_earlier_and_waits_to_recover() {
+        let memory = |mb| Some(Memory { total: 4096 * MIB, available: mb * MIB });
+        assert!(!pressured(false, memory(513)));
+        assert!(pressured(false, memory(512)));
+        assert!(pressured(true, memory(640)));
+        assert!(!pressured(true, memory(768)));
+        assert!(!pressured(false, None));
     }
 }

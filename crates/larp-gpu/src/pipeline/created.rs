@@ -212,7 +212,7 @@ static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 /// shaders, if this run has not seen the key. Nothing is kept without a
 /// cache folder.
 pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-    if super::blobs::dir().is_none() {
+    if super::blobs::pipeline_cache_read_only() || super::blobs::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -221,7 +221,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
 pub(crate) fn note_quad(key: &str) {
-    if super::blobs::dir().is_none() {
+    if super::blobs::pipeline_cache_read_only() || super::blobs::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,7 +234,7 @@ pub(crate) fn note_quad(key: &str) {
 /// A draw asked for the graphics pipeline with `key` (called at most once per
 /// pipeline per run from `make::ready`).
 pub(crate) fn note_drawn(key: &str) {
-    if super::blobs::dir().is_none() {
+    if super::blobs::pipeline_cache_read_only() || super::blobs::dir().is_none() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
