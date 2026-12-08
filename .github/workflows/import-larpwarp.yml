@@ -1,0 +1,39 @@
+name: Import CNF LARP with WARP
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-larpwarp.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: larpwarp-source-import
+jobs:
+  import:
+    if: ${{ github.repository == 'mibel10/larpwarp' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Import pinned source and apply the WARP patch
+        env:
+          UPSTREAM_COMMIT: 447b9cb12d82df989f1f4181709ff635d5ddc605
+        run: |
+          set -euo pipefail
+          test -f .larpwarp-import.patch
+          test ! -e Cargo.toml
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git -C "$tmp" init
+          git -C "$tmp" fetch --depth=1 --no-tags https://github.com/larpcity/larp.git "$UPSTREAM_COMMIT"
+          test "$(git -C "$tmp" rev-parse FETCH_HEAD)" = "$UPSTREAM_COMMIT"
+          git -C "$tmp" archive FETCH_HEAD | tar --extract --exclude=.github/workflows --file=-
+          git apply --check .larpwarp-import.patch
+          git apply .larpwarp-import.patch
+          rm .larpwarp-import.patch
+          printf 'Source: https://github.com/larpcity/larp/tree/%s\nUpstream automation workflows were not imported.\nThis snapshot includes the optional Windows WARP patch. See docs/warp-probe.md.\n' "$UPSTREAM_COMMIT" > LARPWARP-SOURCE.txt
+          test -s LICENSE
+          test -s crates/larp-gpu/src/warp.rs
+          test -s tools/prepare-warp.ps1
+          git add -A
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Import CNF LARP snapshot with optional Windows WARP"
+          git push origin HEAD:main
