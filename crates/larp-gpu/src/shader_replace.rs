@@ -282,21 +282,67 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
+            let pilot = warp_shadow_miss();
             if switched_off() {
+                if pilot {
+                    return Err("WARP shadow pilot requires shader replacements".into());
+                }
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
                 );
                 return Ok(HashMap::new());
             }
             folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                let mut identity = folder_identity(&dir);
+                let mut files = read(&dir)?;
+                if pilot {
+                    identity = apply_shadow_miss(&dir, &mut files, &identity)?;
+                }
+                let _ = READ_IDENTITY.set(identity);
+                Ok(compact(files))
             })
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+// This intentionally changes one compute pass, not the device or the BVH path.
+fn warp_shadow_miss() -> bool {
+    larp_core::switch::on("LARP_WARP_SHADOW_MISS")
+        && matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled" | "system"))
+}
+
+fn apply_shadow_miss(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    normal_identity: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let key = ("07c93bfb77fecebb".to_owned(), "compute");
+    let base = files.get(&key).ok_or("WARP shadow pilot: original pass missing")?;
+    let interface = base.interface.clone().ok_or("WARP shadow pilot: original interface missing")?;
+    let pilot_dir = dir.join("warp-shadow-miss");
+    let variant = |dir: &Path| {
+        let path = dir.join("07c93bfb77fecebb.compute.dxil");
+        let (_, mut file) = load(&path)
+            .map_err(|e| format!("WARP shadow pilot: {}: {e}", path.display()))?;
+        if file.bindings.iter().any(|b| b.structure) {
+            return Err(format!("WARP shadow pilot: unexpected structure binding in {}", path.display()));
+        }
+        file.interface = Some(interface.clone());
+        Ok(file)
+    };
+    let mut file = variant(&pilot_dir)?;
+    let wide = variant(&pilot_dir.join("heap-2097152"))?;
+    let mut identity = blake3::Hasher::new();
+    identity.update(b"warp-shadow-miss-v1");
+    identity.update(normal_identity);
+    identity.update(blake3::hash(&file.bytes).as_bytes());
+    identity.update(blake3::hash(&wide.bytes).as_bytes());
+    file.wide = Some(Box::new(wide));
+    files.insert(key, file);
+    tracing::info!(hash = "07c93bfb77fecebb", "WARP shadow pilot: alternate shader registered; DXR stays on for other passes");
+    Ok(*identity.finalize().as_bytes())
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every

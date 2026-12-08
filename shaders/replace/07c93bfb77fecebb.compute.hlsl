@@ -25,7 +25,9 @@
 static uint _15973;
 
 ByteAddressBuffer _54 : register(t252, space1);
+#ifndef LARP_WARP_SHADOW_MISS
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer _62 : register(t255, space1);
 cbuffer _69_71 : register(b0, space0)
 {
@@ -2493,6 +2495,10 @@ void comp_main()
                     {
                         // The walk of the fixed copy, replaced by a host ray query (trace_shadow_rays.hlsli); its result in
                         // the registers the code after X reads ("Live at X"). The site: console view 0x4748, E 0x4808, W [0x4800, 0x6D98), X 0x6D98.
+#ifdef LARP_WARP_SHADOW_MISS
+                        // Keep the original post-walk code and its packed outputs.
+                        ShadowRaysHit _rhF = shadow_rays_miss(asfloat(_2934));
+#else
                         ShadowRaysPass _rpF;
                         _rpF.records = min(asuint(asfloat(_54.Load<uint>((min((((_119 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                         _rpF.palette = min(asuint(asfloat(_54.Load<uint>((min((((_119 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -2502,6 +2508,7 @@ void comp_main()
                         _rpF.zero_term = float3(asfloat(_2878), asfloat(_2879), asfloat(_2880));
                         // The pass's fixed view: root parameter 1 +0x60 on the console (0x4748), t248 on the host.
                         ShadowRaysHit _rhF = shadow_rays_trace(scene0, float3(asfloat(_2878), asfloat(_2879), asfloat(_2880)), _2912, float3(asfloat(_2768), asfloat(_2770), asfloat(_2772)), asfloat(_2934), _rpF, _74);
+#endif
                         uint _8303 = asuint(_rhF.t); // t, else t max
                         uint _8309 = asuint(_rhF.i); // I
                         uint _8307 = asuint(_rhF.j); // J
@@ -2919,6 +2926,9 @@ void comp_main()
                     {
                         // The walk of the heap copy, replaced by a host ray query (trace_shadow_rays.hlsli); its result in
                         // the registers the code after X reads ("Live at X"). The site: console view 0x1D44, E 0x1E08, W [0x1E00, 0x4398), X 0x4398.
+#ifdef LARP_WARP_SHADOW_MISS
+                        ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2934));
+#else
                         ShadowRaysPass _rpH;
                         _rpH.records = min(asuint(asfloat(_54.Load<uint>((min((((_119 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                         _rpH.palette = min(asuint(asfloat(_54.Load<uint>((min((((_119 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
@@ -2936,6 +2946,7 @@ void comp_main()
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2878), asfloat(_2879), asfloat(_2880)), _2912, float3(asfloat(_2768), asfloat(_2770), asfloat(_2772)), asfloat(_2934), _rpH, _74);
                         }
+#endif
                         uint _3010 = asuint(_rhH.t); // t, else t max
                         uint _3016 = asuint(_rhH.i); // I
                         uint _3014 = asuint(_rhH.j); // J
