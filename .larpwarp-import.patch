@@ -1,0 +1,404 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 0a9bd71..c8a2fbd 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -73,6 +73,8 @@ struct Cli {
+ 
+ #[derive(Subcommand)]
+ enum Command {
++    /// Verify WARP device capabilities without opening the game.
++    WarpInfo,
+     /// Summarise one PE image: headers, sections, imports, TLS, build id.
+     Inspect {
+         file: PathBuf,
+@@ -219,6 +221,7 @@ fn main() -> Result<()> {
+     let cli = Cli::parse();
+     larp_core::i18n::initialize(cli.lang.as_deref());
+     match cli.command {
++        Command::WarpInfo => larp_gpu::warp_info().map_err(anyhow::Error::from),
+         Command::Inspect {
+             file,
+             imports,
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 0e355b7..112ece9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3083,6 +3083,7 @@ fn headless_adapters_are_named_by_their_description() {
+ }
+ 
+ fn create() -> windows::core::Result<Host> {
++    let warp = crate::warp::prepare()?;
+     // Before the device: vkd3d-proton reads its options when it is made.
+     crate::pipeline::prepare_host();
+     // And PIX's capture libraries hook its making.
+@@ -3158,7 +3159,7 @@ fn create() -> windows::core::Result<Host> {
+         if pix || (native && GetModuleHandleW(w!("WinPixTimingCapturer.dll")).is_ok()) {
+             crate::pix::mark_attached();
+         }
+-        let device = create_host_device()?;
++        let device = create_host_device(warp.as_ref())?;
+         // Before anything else has a static sampler.
+         crate::pipeline::samplers::prime(&device);
+         crate::tdr::log();
+@@ -3244,7 +3245,12 @@ fn create() -> windows::core::Result<Host> {
+ /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
+ /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
+ /// default adapter if `IDXGIFactory6` enumeration yields none.
+-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
++unsafe fn create_host_device(warp: Option<&crate::warp::Runtime>) -> windows::core::Result<ID3D12Device> {
++    if let Some(warp) = warp {
++        let device = warp.device()?;
++        enhanced_barriers(&device)?;
++        return Ok(device);
++    }
+     let mut last_err: Option<windows::core::Error> = None;
+     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+         let mut idx = 0u32;
+@@ -3320,6 +3326,19 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+     Ok(device)
+ }
+ 
++/// Probe the same WARP device selection and feature gates used by the title
++/// renderer, without opening game files or creating a presentation window.
++pub fn warp_info() -> windows::core::Result<()> {
++    let warp = crate::warp::prepare()?.ok_or_else(|| windows::core::Error::new(
++        windows::Win32::Foundation::E_INVALIDARG,
++        "set LARP_WARP=1 (bundled) or LARP_WARP=system before warp-info",
++    ))?;
++    // SAFETY: the runtime was prepared in this process before D3D12 creation.
++    let _device = unsafe { create_host_device(Some(&warp)) }?;
++    println!("warp_probe=passed title_executed=false");
++    Ok(())
++}
++
+ /// What the host device must have for the layer's barriers: D3D12 enhanced
+ /// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
+ /// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 3ddd490..387f8f4 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -87,6 +87,8 @@ mod halves;
+ pub mod hdr;
+ pub(crate) mod hudless;
+ mod host;
++mod warp;
++pub use host::warp_info;
+ pub mod nvapi;
+ mod indirect;
+ pub mod list;
+diff --git a/crates/larp-gpu/src/warp.rs b/crates/larp-gpu/src/warp.rs
+new file mode 100644
+index 0000000..b06f706
+--- /dev/null
++++ b/crates/larp-gpu/src/warp.rs
+@@ -0,0 +1,218 @@
++//! Opt-in Windows software D3D12. Keep every real host capability check.
++//! No changes to the process DLL search path or to System32.
++use std::ffi::{OsStr, OsString};
++use std::os::windows::ffi::{OsStrExt, OsStringExt};
++use std::path::{Path, PathBuf};
++
++use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
++use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::*;
++use windows::core::{Error, Result};
++use windows_sys::Win32::Foundation::HMODULE;
++use windows_sys::Win32::System::LibraryLoader::{
++    GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
++    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
++};
++use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
++
++#[derive(Clone, Copy)]
++pub(crate) enum Mode {
++    Bundled,
++    System,
++}
++
++pub(crate) struct Runtime {
++    mode: Mode,
++    warp: PathBuf,
++    core: Option<PathBuf>,
++}
++
++pub(crate) fn prepare() -> Result<Option<Runtime>> {
++    let value = std::env::var_os("LARP_WARP");
++    let Some(mode) = mode(value.as_deref())? else {
++        return Ok(None);
++    };
++    let (warp, core) = match mode {
++        Mode::Bundled => {
++            let exe = std::env::current_exe()
++                .map_err(|e| error(format!("cannot locate larp.exe: {e}")))?;
++            let dir = exe
++                .parent()
++                .ok_or_else(|| error("larp.exe has no parent directory"))?;
++            let warp = dir.join("WARP").join("d3d10warp.dll");
++            let core = dir.join("D3D12").join("D3D12Core.dll");
++            for path in [&warp, &core] {
++                if !path.is_file() {
++                    return Err(error(format!(
++                        "missing app-local runtime: {}",
++                        path.display()
++                    )));
++                }
++            }
++            if std::env::var("LARP_AGILITY")
++                .is_ok_and(|s| matches!(s.trim(), "0" | "off" | "system"))
++            {
++                return Err(error(
++                    "bundled WARP needs the app-local Agility runtime; unset LARP_AGILITY=0",
++                ));
++            }
++            (warp, Some(core))
++        }
++        Mode::System => (system_dir()?.join("d3d10warp.dll"), None),
++    };
++    // Preload the expected WARP by absolute path and retain its reference for
++    // the process. Never try to replace another WARP already loaded.
++    if let Some(h) = module("d3d10warp.dll") {
++        require_path(h, &warp)?;
++    } else {
++        let path = wide(warp.as_os_str());
++        // SAFETY: this is a live NUL-terminated absolute path. Dependencies are
++        // resolved only beside this DLL and in System32.
++        let h = unsafe {
++            LoadLibraryExW(
++                path.as_ptr(),
++                std::ptr::null_mut(),
++                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
++            )
++        };
++        if h.is_null() {
++            return Err(error(format!(
++                "loading {}: {}",
++                warp.display(),
++                std::io::Error::last_os_error()
++            )));
++        }
++        require_path(h, &warp)?;
++    }
++    Ok(Some(Runtime { mode, warp, core }))
++}
++
++fn mode(value: Option<&OsStr>) -> Result<Option<Mode>> {
++    match value {
++        None => Ok(None),
++        Some(v) if v == "0" || v == "off" => Ok(None),
++        Some(v) if v == "1" || v == "bundled" => Ok(Some(Mode::Bundled)),
++        Some(v) if v == "system" => Ok(Some(Mode::System)),
++        _ => Err(error("LARP_WARP accepts 0, 1 (bundled), or system")),
++    }
++}
++
++impl Runtime {
++    pub(crate) fn device(&self) -> Result<ID3D12Device> {
++        // SAFETY: DXGI initializes COM wrappers; the output slot is writable.
++        unsafe {
++            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
++            let adapter = factory.EnumWarpAdapter::<IDXGIAdapter1>()?;
++            let desc = adapter.GetDesc1()?;
++            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
++                return Err(error("DXGI did not return a software WARP adapter"));
++            }
++            let mut device: Option<ID3D12Device> = None;
++            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
++            let device = device.ok_or_else(|| error("WARP did not create a D3D12 device"))?;
++            if device.GetAdapterLuid() != desc.AdapterLuid {
++                return Err(error(
++                    "the D3D12 device did not use the requested WARP adapter",
++                ));
++            }
++            require_path(
++                module("d3d10warp.dll").ok_or_else(|| error("d3d10warp.dll not loaded"))?,
++                &self.warp,
++            )?;
++            if let Some(path) = &self.core {
++                require_path(
++                    module("D3D12Core.dll")
++                        .ok_or_else(|| error("Agility D3D12Core.dll not loaded"))?,
++                    path,
++                )?;
++            }
++
++            let sm = shader_model(&device)?;
++            tracing::info!(
++                mode = match self.mode { Mode::Bundled => "bundled", Mode::System => "system" },
++                warp_path = %self.warp.display(),
++                core_path = ?self.core,
++                shader_model = %format!("{}.{}", sm >> 4, sm & 15),
++                "verified WARP software adapter and loaded runtime"
++            );
++            if sm < 0x66 {
++                return Err(error(format!(
++                    "WARP reports SM {}.{}; LARP requires SM 6.6",
++                    sm >> 4,
++                    sm & 15
++                )));
++            }
++            Ok(device)
++        }
++    }
++}
++
++fn shader_model(device: &ID3D12Device) -> Result<i32> {
++    for requested in (0x60..=0x6a).rev() {
++        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
++            HighestShaderModel: D3D_SHADER_MODEL(requested),
++        };
++        // SAFETY: this feature uses the matching writable structure.
++        let result = unsafe {
++            device.CheckFeatureSupport(
++                D3D12_FEATURE_SHADER_MODEL,
++                (&mut model as *mut D3D12_FEATURE_DATA_SHADER_MODEL).cast(),
++                size_of_val(&model) as u32,
++            )
++        };
++        match result {
++            Ok(()) => return Ok(model.HighestShaderModel.0),
++            Err(e) if e.code() == E_INVALIDARG => (),
++            Err(e) => return Err(e),
++        }
++    }
++    Err(error("WARP does not report Shader Model 6.x support"))
++}
++
++fn error(msg: impl AsRef<str>) -> Error {
++    Error::new(E_FAIL, msg.as_ref())
++}
++fn wide(text: &OsStr) -> Vec<u16> {
++    text.encode_wide().chain([0]).collect()
++}
++
++fn module(name: &str) -> Option<HMODULE> {
++    let name = wide(OsStr::new(name));
++    // SAFETY: the string is NUL-terminated and lives through the call.
++    let h = unsafe { GetModuleHandleW(name.as_ptr()) };
++    (!h.is_null()).then_some(h)
++}
++
++fn path_from_api(call: impl FnOnce(&mut [u16]) -> u32) -> Result<PathBuf> {
++    let mut text = vec![0u16; 32768];
++    let n = call(&mut text) as usize;
++    if n == 0 || n >= text.len() {
++        return Err(error("Windows did not return the full runtime DLL path"));
++    }
++    Ok(OsString::from_wide(&text[..n]).into())
++}
++
++fn system_dir() -> Result<PathBuf> {
++    // SAFETY: the vector is writable for its reported length.
++    path_from_api(|buf| unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) })
++}
++
++fn require_path(h: HMODULE, expected: &Path) -> Result<()> {
++    // SAFETY: a live borrowed module and a writable path buffer.
++    let actual =
++        path_from_api(|buf| unsafe { GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) })?;
++    let same = actual
++        .canonicalize()
++        .ok()
++        .zip(expected.canonicalize().ok())
++        .is_some_and(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()));
++    if !same {
++        return Err(error(format!(
++            "loaded {}, expected {}; refusing silent runtime fallback",
++            actual.display(),
++            expected.display()
++        )));
++    }
++    Ok(())
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 140c3da..fe84e05 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -112,6 +112,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_TITLE_MEMORY` | `title`, `process` | `process` | What `XMemGetWorkingSetStatistics` tells the title it uses. `process`: everything the process has committed (larp's own memory included). `title`: only the title's own memory (its `XMemVirtualAlloc` reservations' committed pages, its default-allocator blocks and its physical pages); the `title memory:` info line then shows both. Another value is taken as `process`, with a warning. |
+ | `LARP_HOST_NAME` | `<file name>` (e.g. `host.exe`) | unset | From the start of `run --execute` until the mods are loaded (a `winmm.dll` proxy beside `larp.exe`, MFG Unlocker, `mods\`; a library loaded early, such as NVIDIA's, can pull the proxy in on its own), the process' main module goes by this file name, in the same folder, for mods that only start in a host program they know (`GetModuleFileNameW(NULL)` in their `DllMain`). Put back right after, so larp's own path is unchanged. `winmm.dll` is delay-loaded, so a proxy beside `larp.exe` is loaded by full path at that point instead of at process start; the log and the run summary name the `winmm.dll` in use. |
+ | `LARP_AGILITY` | `0` | unset (Agility SDK 1.620 from `bin\D3D12\`) | `0` runs on Windows' own D3D12 runtime instead of the bundled Agility SDK; buffer views then fall back to by-element. Without a `bin\D3D12\D3D12Core.dll`, or with one of another version, larp also asks Windows for that runtime or version. For bisecting `0x887A0005`. |
++| `LARP_WARP` | `1`, `system`, `0` | unset (hardware selection unchanged) | Windows experimental: `1` uses an app-local WARP plus Agility; `system` selects the Windows WARP DLL; `0` keeps the original path. Both WARP modes require the real FL 12.0, SM 6.6 and enhanced-barrier interfaces. No silent fallback. See [WARP probe](warp-probe.md). |
+ | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
+ | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
+ | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` (optional `0x` prefix) | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. Invalid non-empty entries are ignored and logged. |
+diff --git a/docs/warp-probe.md b/docs/warp-probe.md
+new file mode 100644
+index 0000000..a2ec7a1
+--- /dev/null
++++ b/docs/warp-probe.md
+@@ -0,0 +1,24 @@
++# Optional Windows WARP probe
++
++WARP is CPU rendering, not acceleration on an Intel GPU. This experimental
++option does not change the default hardware path. It is not a gameplay or FPS
++claim. Nothing changes System32 or the installed GPU driver.
++
++1. Build the patched LARP the same way as the original Windows x64 MSVC build
++   (including the original shader compiler and C++ requirements).
++2. From PowerShell in the source checkout, put that executable and the official
++   pinned redistributables in a **new** test folder:
++   `.\tools\prepare-warp.ps1 -LarpExe "C:\path\to\your\built\larp.exe"`
++3. In that folder: `$env:LARP_WARP='1'; .\larp.exe warp-info`
++
++The probe uses the same device selection and capability checks as the game path,
++but does not start the game, create a window or submit a frame. It verifies the
++software adapter and the DLL paths actually loaded, queries the shader model,
++and preserves D3D12 enhanced-barrier, Device10 and CommandList7 requirements.
++Success prints `warp_probe=passed title_executed=false`.
++For system WARP, use `$env:LARP_WARP='system'`; add `$env:LARP_AGILITY='0'` to also
++use the system D3D12 runtime. Don't expect an old runtime to pass the checks.
++Clear `LARP_WARP` to go back to automatic hardware selection.
++
++Packages: [WARP 1.0.23](https://www.nuget.org/packages/Microsoft.Direct3D.WARP/1.0.23)
++and [Agility 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0).
+diff --git a/tools/prepare-warp.ps1 b/tools/prepare-warp.ps1
+new file mode 100644
+index 0000000..9d07a73
+--- /dev/null
++++ b/tools/prepare-warp.ps1
+@@ -0,0 +1,43 @@
++# Stages a new diagnostic directory; never overwrites an installed release.
++param(
++    [Parameter(Mandatory=$true)][string]$LarpExe,
++    [string]$Destination = 'larp-warp-probe'
++)
++$ErrorActionPreference = 'Stop'
++$exe = (Resolve-Path -LiteralPath $LarpExe).Path
++if (Test-Path -LiteralPath $Destination) { throw "Choose a new destination directory: $Destination" }
++$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
++$packages = @(
++    @{ Name='microsoft.direct3d.warp'; Version='1.0.23'; Folder='WARP'; Files=@('d3d10warp.dll');
++       SHA='700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5' },
++    @{ Name='microsoft.direct3d.d3d12'; Version='1.621.0'; Folder='D3D12'; Files=@('D3D12Core.dll','d3d12SDKLayers.dll');
++       SHA='560fb6b1904812529fb505a71840674ec1f34bbe48fba47729170370cdaf0141' }
++)
++$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("larp-warp-" + [Guid]::NewGuid())
++$stage = Join-Path $tmp 'stage'
++New-Item -ItemType Directory -Path $stage | Out-Null
++try {
++    foreach ($p in $packages) {
++        $zip = Join-Path $tmp "$($p.Name).zip"
++        $out = Join-Path $tmp $p.Name
++        $uri = "https://api.nuget.org/v3-flatcontainer/$($p.Name)/$($p.Version)/$($p.Name).$($p.Version).nupkg"
++        Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $zip
++        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $p.SHA) {
++            throw "Unexpected SHA-256 for $($p.Name) $($p.Version)"
++        }
++        Expand-Archive -LiteralPath $zip -DestinationPath $out
++        $bin = Join-Path $stage $p.Folder
++        $legal = Join-Path $stage "licenses/$($p.Folder)"
++        New-Item -ItemType Directory -Path $bin,$legal | Out-Null
++        foreach ($dll in $p.Files) {
++            Copy-Item -LiteralPath (Join-Path $out "build/native/bin/x64/$dll") -Destination $bin
++        }
++        Copy-Item -LiteralPath (Join-Path $out 'LICENSE.txt'),(Join-Path $out 'distributable files.txt') -Destination $legal
++    }
++    Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'larp.exe')
++    if (Test-Path -LiteralPath $dest) { throw "Destination was created while staging: $dest" }
++    Copy-Item -LiteralPath $stage -Destination $dest -Recurse
++    Write-Host "Ready: $dest. In PowerShell set `$env:LARP_WARP='1' and run .\larp.exe warp-info from that directory."
++} finally {
++    Remove-Item -LiteralPath $tmp -Recurse -Force
++}
