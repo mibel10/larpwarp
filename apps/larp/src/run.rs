@@ -194,7 +194,13 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    if let Some(res) = larp_hle::settings::requested_resolution() {
+    let resolution = larp_hle::settings::requested_resolution();
+    let half_scene = larp_hle::settings::legacy_half_scene();
+    anyhow::ensure!(!half_scene || (resolution == Some((640, 360))
+        && std::env::var("LARP_WARP").as_deref() == Ok("1")
+        && std::env::var("LARP_UPSCALER").as_deref() == Ok("off")),
+        "experimental 180p scene requires 360p output, bundled WARP and LARP_UPSCALER=off");
+    if let Some(res) = resolution {
         let series_s = matches!(console, Console::SeriesS);
         let low_output = larp_game::settings::low_output(res);
         if low_output || matches!(res, (3440, 1440) | (5120, 1440)) {
@@ -209,9 +215,12 @@ pub fn run(
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::native_sdr_output(&hash, image.base(), series_s, res, legacy)? };
+            unsafe { crate::hooks::native_sdr_output(&hash, image.base(), series_s, res, legacy, half_scene)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            if half_scene {
+                println!("resolution     experimental half-scale (requested 320x180 scene; 640x360 output)");
+            }
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }

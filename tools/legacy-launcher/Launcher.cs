@@ -1,0 +1,273 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+internal static class Launcher
+{
+    internal static readonly string[] Groups = {
+        "geometry", "textures", "shadows", "effects", "water", "shadow-extra", "cheap-volumetrics"
+    };
+    internal static readonly string[] Labels = {
+        "Menos detalhes de objetos, carros e vegetação", "Texturas e streaming leves",
+        "Sombras básicas", "Menos efeitos e partículas", "Água e reflexos leves",
+        "Sombras extras no mínimo", "Neblina, iluminação e lens flare leves"
+    };
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args.Length == 1 && args[0] == "--self-test") return SelfTest();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new LauncherWindow(AppDomain.CurrentDomain.BaseDirectory));
+        return 0;
+    }
+
+    internal static ProcessStartInfo Build(string engine, string game, string output, bool half,
+                                          bool adaptive, IEnumerable<string> selected, bool preload, bool probe)
+    {
+        if (output != "360p" && output != "540p" && output != "720p")
+            throw new ArgumentException("Resolução inválida.");
+        if (half && output != "360p") throw new ArgumentException("180p exige saída em 360p.");
+        var start = new ProcessStartInfo(engine) {
+            UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(engine),
+            Arguments = probe ? "warp-info" : "run " + QuoteExecutable(game) + " --console series-s --execute",
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        var env = start.EnvironmentVariables;
+        foreach (string k in new[] { "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_EXPERIMENTAL_VIRTUAL_HUD",
+            "LARP_ALLOW_NO_RT", "LARP_FG_BACKEND", "LARP_PRELOAD" }) env.Remove(k);
+        env["LARP_WARP"] = "1";
+        if (probe) return start;
+        env["LARP_RESOLUTION"] = output;
+        env["LARP_FRAME_GENERATION"] = "off";
+        env["LARP_UPSCALER"] = "off";
+        env["LARP_MFG_UNLOCKER"] = "0";
+        env["LARP_D3D12_DEBUG"] = "0";
+        env["LARP_D3D12_GBV"] = "0";
+        env["LARP_SKIP_INTRO"] = "1";
+        env["LARP_PIPELINE_BLOBS"] = "1";
+        env["LARP_KEEP_GRAPHICS_PIPELINES"] = "0";
+        env["LARP_KEEP_DRAWN_PIPELINES"] = "0";
+        env["LARP_PRELOAD_THREADS"] = "1";
+        env["LARP_DSTORAGE_WORKERS"] = "1";
+        env["LARP_WARP_ADAPTIVE_RAM"] = adaptive ? "1" : "0";
+        if (adaptive) {
+            env.Remove("LARP_DSTORAGE_STAGING_MB");
+            env.Remove("DARNER_DSTORAGE_STAGING_MB");
+            env["LARP_PIPELINE_BLOBS_MEMORY_MB"] = "16";
+        }
+        var choices = new HashSet<string>(selected, StringComparer.Ordinal);
+        var approved = new List<string>();
+        foreach (string g in Groups) if (choices.Contains(g)) approved.Add(g);
+        if (half) approved.Add("render-half");
+        env["LARP_LEGACY_GRAPHICS"] = string.Join(",", approved.ToArray());
+        env["LARP_TEXTURE_DETAIL"] = choices.Contains("textures") ? "2" : "0";
+        if (choices.Contains("textures")) env["LARP_KEPT_MIPS_MB"] = "32";
+        if (preload) env["LARP_PRELOAD"] = "1";
+        return start;
+    }
+
+    private static string QuoteExecutable(string path)
+    {
+        // A Windows .exe path cannot contain a literal quote or end in a backslash.
+        if (string.IsNullOrWhiteSpace(path) || path.IndexOfAny(new[] {'"', '\r', '\n', '\0'}) >= 0 ||
+            !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Selecione um arquivo .exe válido.");
+        return "\"" + path + "\"";
+    }
+
+    private static int SelfTest()
+    {
+        const string engine = @"C:\Larp WARP\larp.exe";
+        const string game = @"C:\Meu Jogo\game.exe";
+        Environment.SetEnvironmentVariable("LARP_ALLOW_NO_RT", "1");
+        Environment.SetEnvironmentVariable("LARP_NATIVE_OUTPUT", "4k");
+        Environment.SetEnvironmentVariable("LARP_PRELOAD", "1");
+        var a = Build(engine, game, "360p", true, true, new[] {"water", "bad", "geometry"}, false, false);
+        var b = Build(engine, game, "360p", true, true, new[] {"water", "bad", "geometry"}, true, false);
+        if (a.Arguments != "run \"" + game + "\" --console series-s --execute" || a.FileName != engine ||
+            a.EnvironmentVariables["LARP_LEGACY_GRAPHICS"] != "geometry,water,render-half" ||
+            a.EnvironmentVariables["LARP_ALLOW_NO_RT"] != null ||
+            a.EnvironmentVariables["LARP_NATIVE_OUTPUT"] != null ||
+            a.EnvironmentVariables["LARP_PRELOAD"] != null || b.EnvironmentVariables["LARP_PRELOAD"] != "1" ||
+            a.EnvironmentVariables["LARP_WARP_ADAPTIVE_RAM"] != "1") return 1;
+        foreach (string key in b.EnvironmentVariables.Keys)
+            if (key != "LARP_PRELOAD" && b.EnvironmentVariables[key] != a.EnvironmentVariables[key]) return 2;
+        try { Build(engine, game, "540p", true, true, Groups, false, false); return 3; }
+        catch (ArgumentException) { }
+        if (Build(engine, null, "720p", false, false, Groups, false, true).Arguments != "warp-info") return 4;
+        return 0;
+    }
+}
+
+internal sealed class LauncherWindow : Form
+{
+    private readonly string engine;
+    private readonly TextBox game = new TextBox();
+    private readonly ComboBox output = new ComboBox();
+    private readonly CheckBox half = new CheckBox();
+    private readonly CheckBox adaptive = new CheckBox();
+    private readonly CheckedListBox groups = new CheckedListBox();
+    private readonly Button play = new Button();
+    private readonly Button warm = new Button();
+    private readonly Button probe = new Button();
+    private readonly TextBox log = new TextBox();
+    private readonly Label status = new Label();
+    private readonly object logLock = new object();
+    private readonly Queue<string> pending = new Queue<string>();
+    private bool busy;
+    private readonly System.Windows.Forms.Timer flush = new System.Windows.Forms.Timer { Interval = 200 };
+
+    internal LauncherWindow(string folder)
+    {
+        engine = Path.Combine(folder, "larp.exe");
+        Text = "LARP WARP | Legacy";
+        Font = new Font("Segoe UI", 9F);
+        AutoScaleMode = AutoScaleMode.Font;
+        StartPosition = FormStartPosition.CenterScreen;
+        MinimumSize = new Size(560, 445);
+        ClientSize = new Size(660, 595);
+        BackColor = Color.FromArgb(19, 23, 32);
+        ForeColor = Color.FromArgb(232, 235, 240);
+        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        Controls.Add(scroll);
+        var stack = new TableLayoutPanel {
+            Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(20, 14, 20, 14), ColumnCount = 1
+        };
+        stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        scroll.Controls.Add(stack);
+        var heading = new Label {
+            Text = "LARP WARP  /  LEGACY", AutoSize = true, Font = new Font("Segoe UI Semibold", 19F),
+            Margin = new Padding(3, 3, 3, 5)
+        };
+        stack.Controls.Add(heading);
+        stack.Controls.Add(LabelOf("Renderização por CPU • Ajustes experimentais para PCs com pouca memória."));
+        stack.Controls.Add(LabelOf("Executável do jogo"));
+        var picker = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, AutoSize = true };
+        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        picker.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        game.Dock = DockStyle.Fill;
+        picker.Controls.Add(game, 0, 0);
+        var choose = new Button { Text = "Procurar…", AutoSize = true };
+        choose.Click += delegate {
+            using (var dialog = new OpenFileDialog { Filter = "Executáveis (*.exe)|*.exe", CheckFileExists = true }) {
+                if (dialog.ShowDialog(this) == DialogResult.OK) game.Text = dialog.FileName;
+            }
+        };
+        picker.Controls.Add(choose, 1, 0);
+        stack.Controls.Add(picker);
+        var options = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+        options.Controls.Add(LabelOf("Saída"));
+        output.DropDownStyle = ComboBoxStyle.DropDownList;
+        output.Items.AddRange(new object[] {"360p", "540p", "720p"});
+        output.SelectedIndex = 0;
+        output.Width = 80;
+        options.Controls.Add(output);
+        half.Text = "Cena 3D em ~180p"; half.AutoSize = true; half.Checked = true;
+        adaptive.Text = "RAM adaptativa"; adaptive.AutoSize = true; adaptive.Checked = true;
+        options.Controls.Add(half);
+        options.Controls.Add(adaptive);
+        output.SelectedIndexChanged += delegate { half.Enabled = output.SelectedIndex == 0; };
+        stack.Controls.Add(options);
+        stack.Controls.Add(LabelOf("Ajustes gráficos"));
+        groups.Dock = DockStyle.Fill; groups.Height = 130; groups.IntegralHeight = false;
+        groups.CheckOnClick = true;
+        groups.BackColor = Color.FromArgb(28, 33, 45); groups.ForeColor = ForeColor;
+        foreach (string label in Launcher.Labels) groups.Items.Add(label, true);
+        stack.Controls.Add(groups);
+        stack.Controls.Add(LabelOf("DXR: obrigatório. Não há modo raster sem ray tracing validado."));
+        var row = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+        foreach (Button b in new[] {play, warm, probe}) { b.AutoSize = true; b.MinimumSize = new Size(96, 30); row.Controls.Add(b); }
+        play.Text = "Jogar"; warm.Text = "Preparar shaders"; probe.Text = "Verificar WARP";
+        play.Click += async delegate { await Run(false, false); };
+        warm.Click += async delegate { await Run(true, false); };
+        probe.Click += async delegate { await Run(false, true); };
+        stack.Controls.Add(row);
+        status.AutoSize = true;
+        status.Text = "Preparar shaders usa o histórico de partidas anteriores; não abre o gameplay.";
+        stack.Controls.Add(status);
+        log.Dock = DockStyle.Fill; log.Height = 100;
+        log.Multiline = true; log.ReadOnly = true; log.ScrollBars = ScrollBars.Vertical;
+        log.BackColor = Color.FromArgb(12, 15, 22); log.ForeColor = ForeColor;
+        stack.Controls.Add(log);
+        flush.Tick += delegate { Drain(); };
+        flush.Start();
+        FormClosing += delegate(object sender, FormClosingEventArgs e) {
+            if (busy) { e.Cancel = true; status.Text = "Feche o jogo ou aguarde a preparação para sair."; }
+        };
+    }
+
+    private static Label LabelOf(string text) { return new Label { Text = text, AutoSize = true, Margin = new Padding(3, 5, 3, 5) }; }
+
+    private void Record(string line)
+    {
+        if (line == null) return;
+        lock (logLock) {
+            if (pending.Count == 160) pending.Dequeue();
+            pending.Enqueue(line.Length > 1200 ? line.Substring(0, 1200) : line);
+        }
+    }
+
+    private void Drain()
+    {
+        var text = new StringBuilder();
+        lock (logLock) while (pending.Count != 0) text.AppendLine(pending.Dequeue());
+        if (text.Length > 0) {
+            if (log.TextLength > 14000) log.Text = log.Text.Substring(log.TextLength - 6000);
+            log.AppendText(text.ToString());
+        }
+    }
+
+    private async Task Run(bool preload, bool check)
+    {
+        if (busy) return;
+        try {
+            if (!File.Exists(engine)) throw new FileNotFoundException("Coloque o launcher na mesma pasta que o larp.exe do pacote WARP.");
+            string path = game.Text.Trim().Trim('"');
+            if (!check) {
+                if (path.Length == 0) throw new ArgumentException("Selecione o executável do jogo.");
+                path = Path.GetFullPath(path);
+                if (!File.Exists(path) || string.Equals(path, engine, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("Selecione o .exe do jogo, não o launcher ou larp.exe.");
+            }
+            var selected = new List<string>();
+            foreach (int i in groups.CheckedIndices) selected.Add(Launcher.Groups[i]);
+            var info = Launcher.Build(engine, path, (string)output.SelectedItem,
+                half.Enabled && half.Checked, adaptive.Checked, selected, preload, check);
+            busy = true; play.Enabled = warm.Enabled = probe.Enabled = false;
+            log.Clear();
+            status.Text = check ? "Verificando dispositivo WARP…" : preload ? "Preparando shaders conhecidos…" : "LARP em execução…";
+            int code = await Task.Run(delegate {
+                using (var proc = new Process { StartInfo = info }) {
+                    proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { Record(e.Data); };
+                    proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { Record(e.Data); };
+                    if (!proc.Start()) throw new InvalidOperationException("Não foi possível iniciar o LARP.");
+                    proc.BeginOutputReadLine(); proc.BeginErrorReadLine(); proc.WaitForExit();
+                    return proc.ExitCode;
+                }
+            });
+            Drain();
+            status.Text = code != 0 ? "O LARP saiu com código " + code + ". Veja o log abaixo." :
+                check ? "Verificação de dispositivo concluída. Isso não confirma gameplay." :
+                preload ? "Processo encerrado. Veja no log se havia shaders conhecidos para preparar." : "Jogo encerrado.";
+        } catch (Exception e) { status.Text = e.Message; }
+        finally { busy = false; play.Enabled = warm.Enabled = probe.Enabled = true; }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) flush.Dispose();
+        base.Dispose(disposing);
+    }
+}

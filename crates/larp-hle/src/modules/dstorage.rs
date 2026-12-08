@@ -735,7 +735,13 @@ impl Lanes {
 
         let clock = self.clock;
         let staged = self.staged;
-        let staging = self.staging;
+        // Leave explicitly supplied staging limits untouched. A request bigger
+        // than the pressure cap can still run alone, just as before.
+        let staging = if staging_override().is_none() && larp_gpu::warp_memory::under_pressure() {
+            self.staging.min(4 << 20)
+        } else {
+            self.staging
+        };
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 

@@ -77,3 +77,25 @@ Para testar a configuração sem abrir o jogo:
 ```powershell
 .\tools\Iniciar-WARP-Leve.ps1 -Resolucao 360p -Perfil Personalizado -Ajustes Geometria,Texturas -MostrarConfiguracao
 ```
+
+### Aplicativo único (Windows x64)
+
+Extraia o pacote completo e abra **LARP-WARP-Launcher.exe**, ao lado de
+`larp.exe`, `WARP/`, `D3D12/` e `shader-replace/`. Não é preciso abrir
+nenhum `.cmd` ou `.ps1`, nem instalar Rust. Selecione o executável do
+jogo e use **Jogar**, **Preparar shaders** ou **Verificar WARP**. O último
+só verifica as capacidades do dispositivo. A preparação recompila pipelines
+conhecidos de partidas anteriores no mesmo perfil; não cria histórico do nada.
+
+| Ajuste | O que realmente muda |
+| --- | --- |
+| Cena 3D em ~180p | Com saída em 640×360, pede escala de 50% pelo modo SDR verificado e pelo ajuste interno. A saída e o HUD continuam separados. Só está disponível para 360p, com WARP do pacote e upscaler externo desativado. |
+| RAM adaptativa | Verifica memória física e margem de commit no Windows. Entra em contenção a 384 MiB e recupera a 640 MiB. Suspende a retenção de mips descartáveis e baixa o limite de staging concorrente para até 4 MiB; leitores grandes ainda podem rodar sozinhos. |
+| Sombras extras no mínimo | Usa as opções existentes de sombras de tela, superfícies translúcidas e mapas de altura. Não altera resolução física ou frequência dos mapas de sombra. |
+| Neblina e efeitos leves | Reduz opções existentes de volumetria, lens flare e dispersão de luz na pele. Não remove passes arbitrariamente. |
+| Geometria / água | Reduz a distância de detalhe e opções existentes de reflexos. Não há atualização intercalada de reflexos ou LOD por pass separado. |
+
+Não há modo raster sem DXR validado. O launcher não aciona
+`LARP_ALLOW_NO_RT`, não burla a verificação de capacidades e não faz
+alterações no Windows. A compilação e o teste do launcher não demonstram
+gameplay nem medem FPS.

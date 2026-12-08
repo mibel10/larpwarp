@@ -58,9 +58,27 @@ const GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("reflection_quality", "low"),
         ],
     ),
+    ("render-half", &[("scaling_mode", "1/2")]),
+    (
+        "shadow-extra",
+        &[
+            ("directional_screen_space_shadow_quality", "0"),
+            ("shadow_alpha_shadow_quality", "low"),
+            ("shadow_alpha_tinted_shadows", "off"),
+            ("world_height_shadow_quality", "0"),
+        ],
+    ),
+    (
+        "cheap-volumetrics",
+        &[
+            ("volumetrics_lighting_quality", "low"),
+            ("lens_flares_screen_res_div_exponent", "4"),
+            ("subsurface_scatter_quality", "low"),
+        ],
+    ),
 ];
 
-pub(super) struct Profile(u8);
+pub(super) struct Profile(u16);
 
 pub(super) fn parse(raw: &str) -> Profile {
     let mut selected = 0;

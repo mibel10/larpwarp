@@ -1745,6 +1745,9 @@ impl Store {
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+    if crate::warp_memory::under_pressure() {
+        return 0;
+    }
     match (cap, target) {
         (Some(cap), _) => cap,
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),

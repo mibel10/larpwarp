@@ -88,6 +88,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod warp;
+pub mod warp_memory;
 pub use host::{prepare_warp_launch, require_warp_host, warp_info};
 pub mod nvapi;
 mod indirect;
