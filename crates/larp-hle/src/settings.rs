@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod legacy_graphics;
 mod look;
 mod menu;
 mod share;
@@ -62,6 +63,12 @@ struct Opt {
 }
 
 impl Opt {
+    /// Show the source of a launch-only fixed value in both settings menus.
+    fn fixed_by(&self) -> Option<&'static str> {
+        self.env.as_ref().map(|_| self.def.env.unwrap_or("LARP_LEGACY_GRAPHICS"))
+    }
+
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -205,6 +212,10 @@ fn output_size_alias(text: &str) -> &str {
         "1664x936"
     } else if t.eq_ignore_ascii_case("720p") {
         "1280x720"
+    } else if t.eq_ignore_ascii_case("540p") {
+        "960x540"
+    } else if t.eq_ignore_ascii_case("360p") {
+        "640x360"
     } else {
         t
     }
@@ -634,6 +645,8 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
+    let legacy = std::env::var("LARP_LEGACY_GRAPHICS").unwrap_or_default();
+    let legacy = legacy_graphics::parse(&legacy);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -642,7 +655,11 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: env(def).or_else(|| {
+                let raw = legacy.value(def.key)?;
+                let idx = parse(def, raw).flatten()?;
+                Some((raw.to_owned(), def.choices[idx].value))
+            }),
         })
         .collect();
     for line in file.strays() {
@@ -693,7 +710,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.fixed_by().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -1241,6 +1258,9 @@ mod tests {
         assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
         assert_eq!(parsed_dims("936p"), Some((1664, 936)));
         assert_eq!(parsed_dims("720p"), Some((1280, 720)));
+        assert_eq!(parsed_dims("540p"), Some((960, 540)));
+        assert_eq!(parsed_dims("360P"), Some((640, 360)));
+        assert_eq!(parsed_dims("640x360"), Some((640, 360)));
         assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));

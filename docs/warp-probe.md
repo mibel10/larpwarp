@@ -47,3 +47,33 @@ compilado e os recursos do jogo que você já tem localmente:
 O script seleciona Series S, saída 720p, dois níveis a menos nas texturas
 transmitidas e desliga a geração de quadros. Não promete resolução interna
 de 720p, aumento de FPS nem funcionamento do jogo. O modo normal não muda.
+
+### 360p e ajustes abaixo do mínimo
+
+Com o pacote completo do LARP WARP recompilado, mantenha
+`Iniciar-WARP-Leve.cmd` e `Iniciar-WARP-Leve.ps1` juntos e abra o `.cmd`
+no Windows. Escolha **360p (640×360)**, **540p (960×540)** ou **720p
+(1280×720)** e informe o caminho dos executáveis quando solicitado.
+360p/540p são modos experimentais nativos de saída para **1.0.2.1**:
+ajustam a lista de modos do jogo, a saída do renderer e a apresentação,
+não só o tamanho da janela. A resolução interna pode ser menor de acordo
+com a escala 3D do jogo. A UI continua usando o layout legado para não
+alterar sua composição.
+
+- **Leve:** mantém os ajustes de memória do WARP, texturas até dois níveis
+  abaixo e sem geração de quadros.
+- **Completo:** acrescenta os cinco grupos experimentais.
+- **Personalizado:** libera os cinco grupos separadamente: geometria e
+  vegetação, texturas e streaming, sombras, efeitos, água e reflexos.
+
+Os grupos usam opções já existentes, como alcance de detalhes de 25%,
+sombras de partículas desligadas e reflexos da água em 256×128. Os efeitos sobre o
+desempenho e o uso de memória variam. O perfil não altera
+`settings.ini`, não diminui o requisito de DXR e não garante gameplay
+ou ganho de FPS.
+
+Para testar a configuração sem abrir o jogo:
+
+```powershell
+.\tools\Iniciar-WARP-Leve.ps1 -Resolucao 360p -Perfil Personalizado -Ajustes Geometria,Texturas -MostrarConfiguracao
+```

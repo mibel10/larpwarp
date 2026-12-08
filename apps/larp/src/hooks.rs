@@ -210,8 +210,8 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+pub unsafe fn native_sdr_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "custom native SDR output requires the supported retail build (1.0.2.1)");
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -242,7 +242,9 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
-        larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        if !larp_game::settings::low_output(output) {
+            larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        }
         if let Some(address) = crate::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the

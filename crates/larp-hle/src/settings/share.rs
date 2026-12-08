@@ -378,7 +378,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut restart = false;
     for (i, pick) in std::mem::take(&mut plan.settings) {
         let key = SETTINGS[i].key;
-        if let Some(var) = s.opts[i].def.env.filter(|_| s.opts[i].env.is_some()) {
+        if let Some(var) = s.opts[i].fixed_by() {
             plan.skipped.push((format!("{SETTINGS_SECTION}.{key}"), format!("fixed by {var} in the environment")));
             continue;
         }

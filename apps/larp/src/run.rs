@@ -196,8 +196,10 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        let low_output = larp_game::settings::low_output(res);
+        if low_output || matches!(res, (3440, 1440) | (5120, 1440)) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+                anyhow::ensure!(!low_output, "360p and 540p require the legacy HUD layout");
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -207,7 +209,7 @@ pub fn run(
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+            unsafe { crate::hooks::native_sdr_output(&hash, image.base(), series_s, res, legacy)? };
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
