@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/build-legacy-launcher.yml']
+    paths: ['.github/workflows/build-legacy-launcher.yml', 'crates/larp-gpu/src/warp.rs']
 permissions:
   contents: read
 concurrency:
