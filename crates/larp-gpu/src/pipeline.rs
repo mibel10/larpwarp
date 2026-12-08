@@ -186,6 +186,9 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
+                if larp_shader::emit::warp_raster() {
+                    require_raster(&self.hash, self.stage, &done);
+                }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
@@ -279,6 +282,9 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&self.container, true);
                 drop(zone);
+                if larp_shader::emit::warp_raster() {
+                    require_raster(&self.hash, self.stage, &done);
+                }
                 match done {
                     Ok(t) => {
                         let first = depth_first(&self.container);
@@ -304,6 +310,17 @@ impl Shader {
                 }
             },
         )
+    }
+}
+
+fn require_raster(hash: &str, stage: &str, shader: &Result<Translated, String>) {
+    let checked = shader.as_ref().map_err(Clone::clone)
+        .and_then(|t| crate::shader_replace::verify_raster_output(&t.host));
+    if let Err(reason) = checked {
+        // This is a strict checkpoint. Ending with a nonzero code keeps an
+        // unresolved shader from silently dropping the title's dispatch.
+        eprintln!("WARP raster stopped at {hash}.{stage}: {reason}");
+        std::process::exit(1);
     }
 }
 

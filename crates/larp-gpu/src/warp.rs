@@ -195,6 +195,9 @@ fn cache_identity(warp: &Path, core: &Path) -> std::io::Result<crate::pipeline::
 
     let mut hash = blake3::Hasher::new();
     hash.update(b"larp-warp-bundled-pso-v1");
+    if larp_shader::emit::warp_raster() {
+        hash.update(b"warp-raster-checkpoint-v1");
+    }
     hash_file(&mut hash, b"warp", warp)?;
     hash_file(&mut hash, b"core", core)?;
     hash_file(&mut hash, b"d3d12", &loaded_path("d3d12.dll")?)?;

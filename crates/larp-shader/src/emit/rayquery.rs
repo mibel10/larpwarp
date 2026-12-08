@@ -81,6 +81,22 @@ impl<'a> Lower<'a> {
             }
             Kind::Query => {
                 let guard = self.guard(b, i)?;
+                if super::super::warp_raster() {
+                    if !sites::raster_shadow_site(site) {
+                        return Err("WARP raster shadow site has unverified outputs".into());
+                    }
+                    for &(reg, meaning) in site.outputs {
+                        let value = match meaning {
+                            Meaning::CommittedTOrEntry => {
+                                let entry = inst.read(Reg::V(reg)).ok_or("an unread miss distance")?;
+                                self.i32_of(entry)?
+                            }
+                            _ => self.s.m.i32(0),
+                        };
+                        self.write_placed(inst, Reg::V(reg), value, guard);
+                    }
+                    return Ok(());
+                }
                 let q = self.ray_query(inst, s, site, guard)?;
                 for &(reg, meaning) in site.outputs {
                     let v = self.output(inst, reg, meaning, q.hit, q.t)?;

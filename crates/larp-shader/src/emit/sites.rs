@@ -727,6 +727,26 @@ impl Plan {
     }
 }
 
+/// These two passes consume the trace result as a shadow-occlusion predicate.
+/// The laser pass also consumes the hit distance, which keeps its entry value on a miss.
+pub(super) fn raster_shadow(hash: u64) -> bool {
+    matches!(hash, 0xf607_780a_a8e5_02d0 | 0x32ed_072b_9f84_5048)
+}
+
+pub(super) fn raster_shadow_site(site: &Site) -> bool {
+    site.body.is_none() && site.loads.is_empty() && site.pair.is_none()
+        && !site.outputs.is_empty() && site.outputs.iter().all(|output| matches!(output.1, Meaning::Hit | Meaning::Zero | Meaning::CommittedTOrEntry))
+}
+
+#[cfg(test)]
+#[test]
+fn raster_shadow_sites_have_a_defined_miss_contract() {
+    let entries: Vec<_> = TABLE.iter().filter(|entry| raster_shadow(entry.hash)).collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.iter().map(|entry| entry.sites.len()).sum::<usize>(), 3);
+    assert!(entries.iter().flat_map(|entry| entry.sites).all(raster_shadow_site));
+}
+
 /// The sites of the program with this hash, checked against `p` (the program as decoded,
 /// without substitution, whose resources `native` describes): `None` when the program is not
 /// listed; otherwise the plan, or the name of the first check that failed.
@@ -3062,13 +3082,21 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
             note(hash, &format!("translated with its walks: {why}"));
             None
         }
+        Ok(plan) if super::warp_raster() && !plan.sites.iter().all(|p| raster_shadow_site(p.site)) => {
+            note(hash, "WARP raster rejected the site's output contract");
+            None
+        }
         Ok(plan) => match apply(&plan, p) {
             Ok(q) if !loops_kept(native, p, &q) => {
                 note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
                 None
             }
             Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                if super::warp_raster() {
+                    note(hash, &format!("{} shadow sites use their no-occluder result", plan.len()));
+                } else {
+                    note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                }
                 Some(q)
             }
             Err(e) => {

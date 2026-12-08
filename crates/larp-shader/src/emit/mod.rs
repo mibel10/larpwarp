@@ -324,6 +324,21 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Experimental checkpoint for native Windows WARP. The process selects it
+/// before opening the replacement folder and before reading the shader cache.
+pub fn warp_raster() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        cfg!(windows)
+            && std::env::var("LARP_WARP_RASTER").as_deref() == Ok("1")
+            && matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled" | "system"))
+    })
+}
+
+fn has_bvh_walk(p: &crate::ir::Program) -> bool {
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("image_bvh"))
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -333,11 +348,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    let raster = warp_raster();
+    let hash = by_hash::hash(&c);
+    if (!raster || sites::raster_shadow(hash))
+        && let Some(q) = sites::substituted(&c, &native, &p)
+        && (!raster || !has_bvh_walk(&q))
+    {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
+    }
+    if raster && (has_bvh_walk(&p) || sites::listed(hash)) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "WARP raster has no verified substitution for this BVH walk" });
     }
     translate_built(&c, &native, &p)
 }

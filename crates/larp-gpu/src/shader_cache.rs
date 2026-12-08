@@ -90,6 +90,9 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        if larp_shader::emit::warp_raster() {
+            hash.update(b"warp-raster-checkpoint-v1");
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()

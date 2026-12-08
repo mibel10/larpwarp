@@ -282,10 +282,11 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
+            let raster = larp_shader::emit::warp_raster();
             let pilot = warp_shadow_miss();
             if switched_off() {
-                if pilot {
-                    return Err("WARP shadow pilot requires shader replacements".into());
+                if pilot || raster {
+                    return Err("WARP shadow profiles require shader replacements".into());
                 }
                 tracing::info!(
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
@@ -295,8 +296,8 @@ pub fn open() -> Result<(), String> {
             folder().and_then(|dir| {
                 let mut identity = folder_identity(&dir);
                 let mut files = read(&dir)?;
-                if pilot {
-                    identity = apply_shadow_miss(&dir, &mut files, &identity)?;
+                if pilot || raster {
+                    identity = apply_shadow_miss(&dir, &mut files, &identity, raster)?;
                 }
                 let _ = READ_IDENTITY.set(identity);
                 Ok(compact(files))
@@ -317,32 +318,69 @@ fn apply_shadow_miss(
     dir: &Path,
     files: &mut HashMap<(String, &'static str), File>,
     normal_identity: &[u8; 32],
+    raster: bool,
 ) -> Result<[u8; 32], String> {
-    let key = ("07c93bfb77fecebb".to_owned(), "compute");
-    let base = files.get(&key).ok_or("WARP shadow pilot: original pass missing")?;
-    let interface = base.interface.clone().ok_or("WARP shadow pilot: original interface missing")?;
     let pilot_dir = dir.join("warp-shadow-miss");
-    let variant = |dir: &Path| {
-        let path = dir.join("07c93bfb77fecebb.compute.dxil");
-        let (_, mut file) = load(&path)
-            .map_err(|e| format!("WARP shadow pilot: {}: {e}", path.display()))?;
-        if file.bindings.iter().any(|b| b.structure) {
-            return Err(format!("WARP shadow pilot: unexpected structure binding in {}", path.display()));
-        }
-        file.interface = Some(interface.clone());
-        Ok(file)
-    };
-    let mut file = variant(&pilot_dir)?;
-    let wide = variant(&pilot_dir.join("heap-2097152"))?;
+    let hashes = ["07c93bfb77fecebb", "32ed072b9f845048", "f607780aa8e502d0"];
     let mut identity = blake3::Hasher::new();
-    identity.update(b"warp-shadow-miss-v1");
+    identity.update(if raster { b"warp-raster-checkpoint-v1" } else { b"warp-shadow-miss-v1" });
     identity.update(normal_identity);
-    identity.update(blake3::hash(&file.bytes).as_bytes());
-    identity.update(blake3::hash(&wide.bytes).as_bytes());
-    file.wide = Some(Box::new(wide));
-    files.insert(key, file);
-    tracing::info!(hash = "07c93bfb77fecebb", "WARP shadow pilot: alternate shader registered; DXR stays on for other passes");
+    for &hash in &hashes[..if raster { hashes.len() } else { 1 }] {
+        let key = (hash.to_owned(), "compute");
+        let base = files.get(&key).ok_or_else(|| format!("WARP raster: original pass {hash} missing"))?;
+        let interface = base.interface.clone();
+        if hash == hashes[0] && interface.is_none() {
+            return Err(format!("WARP raster: original interface for {hash} missing"));
+        }
+        let variant = |dir: &Path| -> Result<File, String> {
+            let path = dir.join(format!("{hash}.compute.dxil"));
+            let (_, mut file) = load(&path).map_err(|e| format!("WARP raster: {}: {e}", path.display()))?;
+            raster_dxil(&file.bytes).map_err(|e| format!("WARP raster: {}: {e}", path.display()))?;
+            file.interface = interface.clone();
+            Ok(file)
+        };
+        let mut file = variant(&pilot_dir)?;
+        let wide = variant(&pilot_dir.join("heap-2097152"))?;
+        identity.update(blake3::hash(&file.bytes).as_bytes());
+        identity.update(blake3::hash(&wide.bytes).as_bytes());
+        file.wide = Some(Box::new(wide));
+        files.insert(key, file);
+        tracing::info!(hash, "WARP shadow pass: no-occluder variant registered");
+    }
     Ok(*identity.finalize().as_bytes())
+}
+
+/// Check the final host container, after translation-cache lookup and replacement.
+/// DXIL's Raytracing Tier 1.1 feature bit also covers inline heap queries that
+/// need no named structure binding in PSV0.
+fn raster_dxil(bytes: &[u8]) -> Result<(), String> {
+    let c = Container::parse(bytes).map_err(|e| e.to_string())?;
+    let part = c.part(FourCC::DXIL).ok_or("no DXIL part")?;
+    DxilProgram::parse(part.data).map_err(|e| e.to_string())?;
+    let feature = c.part(FourCC::SFI0).ok_or("no SFI0 part")?;
+    let flags = u64::from_le_bytes(feature.data.try_into().map_err(|_| "invalid SFI0 size")?);
+    if flags & 0x00100000 != 0 {
+        return Err("final DXIL requires Raytracing Tier 1.1".into());
+    }
+    if bindings(&c)?.iter().any(|b| b.structure) {
+        return Err("final DXIL declares an acceleration structure in PSV0".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_raster_output(host: &HostShader) -> Result<(), String> {
+    if host.root_srvs.iter().copied().any(is_rtas_slot)
+        || host.user_data.iter().any(|u| matches!(u.root, RootType::Other(n)
+            if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&n)))
+    {
+        return Err("host interface still maps an acceleration structure".into());
+    }
+    if host.root_uavs.iter().copied().any(|slot| {
+        slot == crate::rt::SLOT_POOL || slot == SLOT_RT_COUNTS || crate::rt::instances_view(slot).is_some()
+    }) {
+        return Err("host interface still maps RT positions, instances or diagnostic counters".into());
+    }
+    raster_dxil(&host.dxil)
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
