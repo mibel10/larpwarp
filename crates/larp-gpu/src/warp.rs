@@ -150,9 +150,80 @@ impl Runtime {
                     sm & 15
                 )));
             }
+            // The native adapter path intentionally rejects software drivers.
+            // Register a separate cache domain only for the verified bundled WARP.
+            if let Some(core) = &self.core {
+                match cache_identity(&self.warp, core) {
+                    Ok(identity) => {
+                        crate::pipeline::set_windows_identity(Some(identity));
+                        tracing::info!("WARP pipeline cache: bundled runtime fingerprint ready");
+                    }
+                    Err(error) => tracing::warn!(%error, "WARP pipeline cache: could not fingerprint runtime; disk cache disabled"),
+                }
+            }
             Ok(device)
         }
     }
+}
+
+// Key software blobs by the actual runtime bytes, the system loader and
+// the CPU family/features. Hardware cache namespaces never change. A failed
+// read leaves the old safe behavior; D3D12 still validates each cached blob.
+fn cache_identity(warp: &Path, core: &Path) -> std::io::Result<crate::pipeline::WindowsIdentity> {
+    use std::io::{self, Read};
+
+    fn hash_file(hash: &mut blake3::Hasher, name: &[u8], path: &Path) -> io::Result<()> {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        hash.update(name);
+        hash.update(&file.get_ref().metadata()?.len().to_le_bytes());
+        let mut chunk = [0u8; 16384];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&chunk[..n]);
+        }
+        Ok(())
+    }
+
+    fn loaded_path(name: &str) -> io::Result<PathBuf> {
+        let h = module(name).ok_or_else(|| io::Error::other(format!("{name} not loaded")))?;
+        path_from_api(|buf| unsafe { GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) })
+            .map_err(io::Error::other)
+    }
+
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"larp-warp-bundled-pso-v1");
+    hash_file(&mut hash, b"warp", warp)?;
+    hash_file(&mut hash, b"core", core)?;
+    hash_file(&mut hash, b"d3d12", &loaded_path("d3d12.dll")?)?;
+    hash_file(&mut hash, b"dxgi", &loaded_path("dxgi.dll")?)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__cpuid, __cpuid_count};
+        let vendor = __cpuid(0);
+        let signature = __cpuid(1);
+        for word in [vendor.ebx, vendor.ecx, vendor.edx, signature.eax, signature.ecx, signature.edx] {
+            hash.update(&word.to_le_bytes());
+        }
+        if vendor.eax >= 7 {
+            let extended = __cpuid_count(7, 0);
+            for word in [extended.ebx, extended.ecx, extended.edx] {
+                hash.update(&word.to_le_bytes());
+            }
+        }
+        hash.update(&[
+            std::is_x86_feature_detected!("avx") as u8,
+            std::is_x86_feature_detected!("avx2") as u8,
+            std::is_x86_feature_detected!("avx512f") as u8,
+        ]);
+    }
+    Ok(crate::pipeline::WindowsIdentity {
+        adapter: *hash.finalize().as_bytes(),
+        driver: 1, // Domain version; actual DLL identity is in the hash above.
+        pix: crate::pix::capturing(),
+    })
 }
 
 fn shader_model(device: &ID3D12Device) -> Result<i32> {
