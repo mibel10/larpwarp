@@ -38,11 +38,29 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Build LARP and compile replacement shaders
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --locked --release --target x86_64-pc-windows-msvc -p larp
           if ($LASTEXITCODE -ne 0) { throw 'LARP compilation failed.' }
+      - name: Verify MSVC runtime is not required on the target PC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'MSVC tools not found.' }
+          $dumpbin = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe') -File | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin not found.' }
+          $engine = (Resolve-Path 'target/x86_64-pc-windows-msvc/release/larp.exe').Path
+          $imports = & $dumpbin.FullName /dependents "$engine"
+          if ($LASTEXITCODE -ne 0) { throw 'Import table could not be read.' }
+          $imports | Write-Host
+          if (($imports -join "`n") -match '(?im)^\s*(msvcp14[^\s]*|vcruntime14[^\s]*|concrt14[^\s]*|vcomp14[^\s]*)\.dll\s*$') {
+            throw 'larp.exe still requires external Visual C++ runtime DLLs.'
+          }
       - name: Package official runtime, engine, and shaders
         shell: pwsh
         run: |
