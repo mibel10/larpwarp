@@ -15,6 +15,7 @@ pub(crate) struct Usage {
     pub(crate) peak: u64,
     pub(crate) waits: u64,
     pub(crate) waited: Duration,
+    pub(crate) skipped_for_frame: u64,
 }
 
 pub(super) struct Permit {
@@ -31,12 +32,16 @@ impl WriteBudget {
         *self.usage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn reserve(self: &Arc<Self>, bytes: u64) -> Permit {
+    pub(super) fn reserve(self: &Arc<Self>, bytes: u64, may_wait: bool) -> Option<Permit> {
         // Admit a single oversized blob once earlier writes have drained.
         // Producers must wait outside the pending-map lock used by the writer.
         let full = |usage: &mut Usage| usage.bytes != 0 && bytes > self.limit.saturating_sub(usage.bytes);
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         if full(&mut usage) {
+            if !may_wait {
+                usage.skipped_for_frame += 1;
+                return None;
+            }
             usage.waits += 1;
             let began = Instant::now();
             usage = self.room.wait_while(usage, full).unwrap_or_else(|e| e.into_inner());
@@ -44,7 +49,7 @@ impl WriteBudget {
         }
         usage.bytes += bytes;
         usage.peak = usage.peak.max(usage.bytes);
-        Permit { budget: self.clone(), bytes }
+        Some(Permit { budget: self.clone(), bytes })
     }
 }
 
@@ -65,11 +70,11 @@ mod tests {
     #[test]
     fn full_queue_waits_and_oversized_blob_runs_alone() {
         let budget = Arc::new(WriteBudget::new(10));
-        let first = budget.reserve(6);
-        let second = budget.reserve(4);
+        let first = budget.reserve(6, true).unwrap();
+        let second = budget.reserve(4, true).unwrap();
         let (sent, received) = channel();
         let writer_budget = budget.clone();
-        let oversize = thread::spawn(move || sent.send(writer_budget.reserve(12)).unwrap());
+        let oversize = thread::spawn(move || sent.send(writer_budget.reserve(12, true).unwrap()).unwrap());
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while budget.usage().waits == 0 {
@@ -88,7 +93,7 @@ mod tests {
         // A job abandoned before reaching the writer still releases its room.
         drop(large);
         assert_eq!(budget.usage().bytes, 0);
-        assert_eq!(budget.reserve(10).bytes, 10);
+        assert_eq!(budget.reserve(10, true).unwrap().bytes, 10);
         assert_eq!(budget.usage().bytes, 0);
     }
 }

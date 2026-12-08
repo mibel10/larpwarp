@@ -519,3 +519,23 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn frame_thread_skips_disk_save_when_the_writer_is_full() {
+    let scratch = Scratch::new();
+    let mut store = disk(&scratch.0, A);
+    let limit = BLOB_A.len() as u64;
+    let budget = Arc::new(WriteBudget::new(limit));
+    store.write_budget = Some(budget.clone());
+    let in_flight = budget.reserve(limit, true).unwrap();
+
+    in_play(|| keep(&store, PSO, Arc::from(BLOB_A), false));
+    assert!(!store.on_disk(PSO));
+    assert_eq!(budget.usage().skipped_for_frame, 1);
+    assert_eq!(budget.usage().waits, 0);
+
+    drop(in_flight);
+    in_play(|| keep(&store, PSO, Arc::from(BLOB_A), false));
+    await_persistence(&store, BLOB_A);
+    assert_eq!(budget.usage().skipped_for_frame, 1);
+}

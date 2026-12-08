@@ -854,7 +854,16 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
-    let permit = store.write_budget.as_ref().map(|budget| budget.reserve(blob.len() as u64));
+    let permit = if let Some(budget) = &store.write_budget {
+        // The title's own frame thread can make a pipeline synchronously.
+        // If the writer is full, keep the live pipeline and skip only its disk save.
+        let Some(permit) = budget.reserve(blob.len() as u64, !IN_PLAY_NOW.get()) else {
+            return;
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
@@ -1019,6 +1028,7 @@ fn say(at: &str) {
         .map(|(kind, b)| format!("{kind} {:.0}", b.load(Relaxed) as f64 / 1e6))
         .collect::<Vec<_>>()
         .join("; ");
+    let writer = writer_usage().unwrap_or_default();
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
     tracing::debug!(
@@ -1034,6 +1044,7 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        writes_skipped_for_frame = writer.skipped_for_frame,
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

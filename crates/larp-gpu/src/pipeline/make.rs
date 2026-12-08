@@ -1658,6 +1658,7 @@ fn progress() {
                         commit_available_mib = ?commit.as_ref().map(|commit| commit.headroom() >> 20),
                         blob_writer_bytes = writer.bytes,
                         blob_writer_peak_bytes = writer.peak,
+                        blob_writer_skipped_for_frame = writer.skipped_for_frame,
                         blob_writer_waits = writer.waits,
                         blob_writer_wait_ms = writer.waited.as_millis() as u64,
                         "WARP pipeline progress"
@@ -1711,6 +1712,7 @@ fn progress() {
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = super::blobs::queue_peak(),
                         blob_writer_peak_bytes = writer.peak,
+                        blob_writer_skipped_for_frame = writer.skipped_for_frame,
                         blob_writer_waits = writer.waits,
                         blob_writer_wait_ms = writer.waited.as_millis() as u64,
                         shader_cache_hits,
