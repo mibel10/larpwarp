@@ -104,6 +104,11 @@ fn recreate_ui_compare_stub(request: usize, title_flag: usize) -> Vec<u8> {
 }
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub fn check_build(hash: &str) -> Result<()> {
+    ensure!(hash == RETAIL, "compact/virtual HUD requires the supported retail executable (1.0.2.1)");
+    Ok(())
+}
+
 const TITLE_SIZE: usize = 0x092d_7924;
 // Instruction locations in the retail executable, identified by their
 // RIP-relative references to the title's interface-size pair.
@@ -130,12 +135,22 @@ struct Change {
 /// Installs only after every instruction has been checked against the
 /// original image and decoded. Roll back earlier writes if a later one fails.
 pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> Result<()> {
-    ensure!(hash == RETAIL, "virtual HUD supports the retail executable only");
+    let stage = larp_hle::modules::d3d12x::selected_virtual_size(output)
+        .context("HUD dimensions exceed supported texture limits")?;
+    install_stage(base, hash, original, stage, true)
+}
+
+pub fn install_fixed(base: usize, hash: &str, original: &[u8], stage: (u32, u32)) -> Result<()> {
+    install_stage(base, hash, original, stage, false)?;
+    larp_hle::modules::d3d12x::set_active_virtual_size(stage);
+    Ok(())
+}
+
+fn install_stage(base: usize, hash: &str, original: &[u8], (virtual_width, virtual_height): (u32, u32), live: bool) -> Result<()> {
+    check_build(hash)?;
     let info = ImageInfo::parse(original)?;
     let memory = larp_loader::near_data(base, 16)?;
     ensure!(memory % std::mem::align_of::<AtomicU64>() == 0, "unaligned HUD size storage");
-    let (virtual_width, virtual_height) = larp_hle::modules::d3d12x::selected_virtual_size(output)
-        .context("HUD dimensions exceed supported texture limits")?;
     // SAFETY: near_data gives this process a fresh aligned writable allocation.
     unsafe { (memory as *mut AtomicU64).write(AtomicU64::new(u64::from(virtual_width) | (u64::from(virtual_height) << 32))) };
     let mut changes = Vec::with_capacity(REFERENCES.len());
@@ -193,14 +208,14 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
         }
         applied += 1;
     }
-    // The title normally rebuilds these resources only when its legacy UI
-    // flag changes. This checked stub can request the same path for a size
-    // change, while retaining the original comparison on all other resets.
-    let compare = base + 0x0248_d829;
-    let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
-    let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
-    // SAFETY: the title image is hash-verified and no title thread runs yet.
-    unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
+    // A fixed stage never changes after startup and needs no reset hook.
+    if live {
+        let compare = base + 0x0248_d829;
+        let expected = [0x38, 0x05, 0xc5, 0x60, 0x4b, 0x08];
+        let stub = recreate_ui_compare_stub(&RECREATE_UI as *const AtomicU8 as usize, base + 0x0a94_38f4);
+        // SAFETY: the title image is hash-verified and no title thread runs yet.
+        unsafe { larp_loader::call_stub(compare, &expected, &stub) }?;
+    }
     // SAFETY: memory remains allocated until process termination.
     let actual = unsafe { (*(memory as *const AtomicU64)).load(Ordering::Relaxed) };
     STAGE_ADDRESS.store(memory, Ordering::Release);

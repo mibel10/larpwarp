@@ -26,6 +26,12 @@ pub fn run(
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
+    let compact_hud = larp_gpu::hud_layout::compact_hud();
+    if compact_hud {
+        // Reject an unsupported executable before mapping, building caches
+        // or loading game DLLs. The installer validates every patch too.
+        crate::hud_virtual::check_build(&hash)?;
+    }
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -200,11 +206,18 @@ pub fn run(
         && std::env::var("LARP_WARP").as_deref() == Ok("1")
         && std::env::var("LARP_UPSCALER").as_deref() == Ok("off")),
         "experimental 180p scene requires 360p output, bundled WARP and LARP_UPSCALER=off");
+    anyhow::ensure!(!compact_hud || matches!(resolution, Some((640, 360) | (960, 540) | (1280, 720))),
+        "compact HUD requires explicit 360p, 540p or 720p output");
     if let Some(res) = resolution {
         let series_s = matches!(console, Console::SeriesS);
         let low_output = larp_game::settings::low_output(res);
-        if low_output || matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if compact_hud || low_output || matches!(res, (3440, 1440) | (5120, 1440)) {
+            let legacy = if compact_hud {
+                let stage = larp_gpu::hud_layout::COMPACT_SIZE;
+                crate::hud_virtual::install_fixed(image.base(), &hash, &original, stage)?;
+                println!("hud            fixed 1280x720; UI pool {} MiB", crate::hooks::ui_pool_bytes_for_layout(stage, res) >> 20);
+                stage
+            } else if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!low_output, "360p and 540p require the legacy HUD layout");
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -256,7 +269,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if !compact_hud && larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)

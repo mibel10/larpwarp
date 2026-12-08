@@ -244,10 +244,10 @@ pub unsafe fn native_sdr_output(hash: &str, base: usize, series_s: bool, output:
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
         if half_scene {
             larp_loader::patch(scale, &stock_scale, &0.5f32.to_le_bytes())?;
-        } else if !larp_game::settings::low_output(output) {
+        } else if !larp_gpu::hud_layout::compact_hud() && !larp_game::settings::low_output(output) {
             larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
         }
-        if let Some(address) = crate::hud_virtual::pool_address() {
+        if let Some(address) = crate::hud_virtual::pool_address().filter(|_| !larp_gpu::hud_layout::compact_hud()) {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the
             // exact current allocation, which is not true if it has grown.
@@ -329,6 +329,14 @@ mod ui_pool_tests {
         let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
         let next = base + SETTINGS_CAVE as usize + load + 7;
         assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
+    }
+
+    #[test]
+    fn compact_hud_pool_uses_720p_surfaces_independent_of_output() {
+        assert_eq!(ui_pool_bytes_for_layout((1280, 720), (640, 360)), 10 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((1280, 720), (960, 540)), 14 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((1280, 720), (1280, 720)), 16 << 20);
+        assert_eq!(ui_pool_bytes_for(640, 360), 66 << 20);
     }
 
     #[test]

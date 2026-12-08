@@ -99,3 +99,16 @@ Não há modo raster sem DXR validado. O launcher não aciona
 `LARP_ALLOW_NO_RT`, não burla a verificação de capacidades e não faz
 alterações no Windows. A compilação e o teste do launcher não demonstram
 gameplay nem medem FPS.
+
+### Atualização: HUD fixo e encerramento
+
+**Interface leve 720p** troca apenas o plano de HUD e menus para 1280×720,
+sem obrigar a cena ou a saída a mudar. A opção é experimental e requer a
+build 1.0.2.1 verificada. Se o mapa, radar ou menus ficarem estranhos,
+desmarque-a e reabra o jogo. Em saída 360p, o tamanho calculado do pool de
+UI passa de 66 MiB para 10 MiB; isso não é uma medição da RAM total.
+
+O botão **Parar** tenta fechar a janela normalmente. Se ela não responder,
+o launcher pede autorização antes de forçar o fechamento. Salve o jogo
+antes de forçar. O pacote Windows verifica na compilação que o motor não
+tem dependência dinâmica das DLLs externas do runtime Visual C++.

@@ -33,11 +33,20 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
+pub const COMPACT_SIZE: (u32, u32) = (1280, 720);
+
+/// Fixed low-memory UI, only for the bundled WARP launch profile.
+pub fn compact_hud() -> bool {
+    static COMPACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPACT.get_or_init(|| larp_core::switch::on("LARP_WARP_HUD_720")
+        && std::env::var("LARP_WARP").as_deref() == Ok("1"))
+}
+
 /// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
 /// once for the run. Every reader of the switch asks here, so all agree.
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VIRTUAL.get_or_init(|| {
+    compact_hud() || *VIRTUAL.get_or_init(|| {
         let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
         virtual_hud_said(value.as_deref())
     })

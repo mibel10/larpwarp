@@ -22,6 +22,10 @@ internal static class Launcher
     private static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--self-test") return SelfTest();
+        if (args.Length == 1 && args[0] == "--self-test-wait") {
+            System.Threading.Thread.Sleep(15000);
+            return 0;
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new LauncherWindow(AppDomain.CurrentDomain.BaseDirectory));
@@ -29,7 +33,7 @@ internal static class Launcher
     }
 
     internal static ProcessStartInfo Build(string engine, string game, string output, bool half,
-                                          bool adaptive, IEnumerable<string> selected, bool preload, bool probe)
+                                          bool adaptive, bool compactHud, IEnumerable<string> selected, bool preload, bool probe)
     {
         if (output != "360p" && output != "540p" && output != "720p")
             throw new ArgumentException("Resolução inválida.");
@@ -44,10 +48,12 @@ internal static class Launcher
         };
         var env = start.EnvironmentVariables;
         foreach (string k in new[] { "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_EXPERIMENTAL_VIRTUAL_HUD",
-            "LARP_ALLOW_NO_RT", "LARP_FG_BACKEND", "LARP_PRELOAD" }) env.Remove(k);
+            "LARP_ALLOW_NO_RT", "LARP_FG_BACKEND", "LARP_PRELOAD", "LARP_AGILITY",
+            "LARP_WARP_HUD_720" }) env.Remove(k);
         env["LARP_WARP"] = "1";
         if (probe) return start;
         env["LARP_RESOLUTION"] = output;
+        env["LARP_WARP_HUD_720"] = compactHud ? "1" : "0";
         env["LARP_FRAME_GENERATION"] = "off";
         env["LARP_UPSCALER"] = "off";
         env["LARP_MFG_UNLOCKER"] = "0";
@@ -76,6 +82,16 @@ internal static class Launcher
         return start;
     }
 
+    // Only receives the already-open Process for the launcher's own child,
+    // never a PID or a program name supplied by the user.
+    internal static void ForceStop(Process child)
+    {
+        try { if (!child.HasExited) child.Kill(); }
+        catch (InvalidOperationException) {
+            if (!child.HasExited) throw;
+        }
+    }
+
     private static string QuoteExecutable(string path)
     {
         // A Windows .exe path cannot contain a literal quote or end in a backslash.
@@ -92,19 +108,27 @@ internal static class Launcher
         Environment.SetEnvironmentVariable("LARP_ALLOW_NO_RT", "1");
         Environment.SetEnvironmentVariable("LARP_NATIVE_OUTPUT", "4k");
         Environment.SetEnvironmentVariable("LARP_PRELOAD", "1");
-        var a = Build(engine, game, "360p", true, true, new[] {"water", "bad", "geometry"}, false, false);
-        var b = Build(engine, game, "360p", true, true, new[] {"water", "bad", "geometry"}, true, false);
+        var a = Build(engine, game, "360p", true, true, true, new[] {"water", "bad", "geometry"}, false, false);
+        var b = Build(engine, game, "360p", true, true, true, new[] {"water", "bad", "geometry"}, true, false);
         if (a.Arguments != "run \"" + game + "\" --console series-s --execute" || a.FileName != engine ||
             a.EnvironmentVariables["LARP_LEGACY_GRAPHICS"] != "geometry,water,render-half" ||
             a.EnvironmentVariables["LARP_ALLOW_NO_RT"] != null ||
             a.EnvironmentVariables["LARP_NATIVE_OUTPUT"] != null ||
             a.EnvironmentVariables["LARP_PRELOAD"] != null || b.EnvironmentVariables["LARP_PRELOAD"] != "1" ||
-            a.EnvironmentVariables["LARP_WARP_ADAPTIVE_RAM"] != "1") return 1;
+            a.EnvironmentVariables["LARP_WARP_ADAPTIVE_RAM"] != "1" ||
+            a.EnvironmentVariables["LARP_WARP_HUD_720"] != "1") return 1;
         foreach (string key in b.EnvironmentVariables.Keys)
             if (key != "LARP_PRELOAD" && b.EnvironmentVariables[key] != a.EnvironmentVariables[key]) return 2;
-        try { Build(engine, game, "540p", true, true, Groups, false, false); return 3; }
+        try { Build(engine, game, "540p", true, true, true, Groups, false, false); return 3; }
         catch (ArgumentException) { }
-        if (Build(engine, null, "720p", false, false, Groups, false, true).Arguments != "warp-info") return 4;
+        if (Build(engine, null, "720p", false, false, false, Groups, false, true).Arguments != "warp-info") return 4;
+        using (var test = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--self-test-wait") {
+            UseShellExecute = false, CreateNoWindow = true
+        })) {
+            if (test == null) return 5;
+            ForceStop(test);
+            if (!test.WaitForExit(5000) || test.ExitCode == 0) return 6;
+        }
         return 0;
     }
 }
@@ -116,15 +140,19 @@ internal sealed class LauncherWindow : Form
     private readonly ComboBox output = new ComboBox();
     private readonly CheckBox half = new CheckBox();
     private readonly CheckBox adaptive = new CheckBox();
+    private readonly CheckBox compact = new CheckBox();
     private readonly CheckedListBox groups = new CheckedListBox();
     private readonly Button play = new Button();
     private readonly Button warm = new Button();
     private readonly Button probe = new Button();
+    private readonly Button stop = new Button();
     private readonly TextBox log = new TextBox();
     private readonly Label status = new Label();
     private readonly object logLock = new object();
     private readonly Queue<string> pending = new Queue<string>();
     private bool busy;
+    private bool stopRequested;
+    private Process active;
     private readonly System.Windows.Forms.Timer flush = new System.Windows.Forms.Timer { Interval = 200 };
 
     internal LauncherWindow(string folder)
@@ -177,6 +205,8 @@ internal sealed class LauncherWindow : Form
         adaptive.Text = "RAM adaptativa"; adaptive.AutoSize = true; adaptive.Checked = true;
         options.Controls.Add(half);
         options.Controls.Add(adaptive);
+        compact.Text = "Interface leve 720p"; compact.AutoSize = true; compact.Checked = true;
+        options.Controls.Add(compact);
         output.SelectedIndexChanged += delegate { half.Enabled = output.SelectedIndex == 0; };
         stack.Controls.Add(options);
         stack.Controls.Add(LabelOf("Ajustes gráficos"));
@@ -187,8 +217,10 @@ internal sealed class LauncherWindow : Form
         stack.Controls.Add(groups);
         stack.Controls.Add(LabelOf("DXR: obrigatório. Não há modo raster sem ray tracing validado."));
         var row = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
-        foreach (Button b in new[] {play, warm, probe}) { b.AutoSize = true; b.MinimumSize = new Size(96, 30); row.Controls.Add(b); }
+        foreach (Button b in new[] {play, warm, probe, stop}) { b.AutoSize = true; b.MinimumSize = new Size(96, 30); row.Controls.Add(b); }
         play.Text = "Jogar"; warm.Text = "Preparar shaders"; probe.Text = "Verificar WARP";
+        stop.Text = "Parar"; stop.Enabled = false;
+        stop.Click += async delegate { await Stop(); };
         play.Click += async delegate { await Run(false, false); };
         warm.Click += async delegate { await Run(true, false); };
         probe.Click += async delegate { await Run(false, true); };
@@ -203,7 +235,7 @@ internal sealed class LauncherWindow : Form
         flush.Tick += delegate { Drain(); };
         flush.Start();
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
-            if (busy) { e.Cancel = true; status.Text = "Feche o jogo ou aguarde a preparação para sair."; }
+            if (busy) { e.Cancel = true; status.Text = "Feche o jogo normalmente ou clique em Parar."; }
         };
     }
 
@@ -228,6 +260,33 @@ internal sealed class LauncherWindow : Form
         }
     }
 
+    private async Task Stop()
+    {
+        var child = active;
+        if (child == null || !stop.Enabled) return;
+        stop.Enabled = false;
+        try {
+            if (child.HasExited) return;
+            if (child.CloseMainWindow()) {
+                stopRequested = true;
+                status.Text = "Pedindo ao jogo para fechar…";
+                await Task.Delay(2500);
+                if (!ReferenceEquals(active, child) || child.HasExited) return;
+            }
+            var answer = MessageBox.Show(this,
+                "O LARP ainda está aberto. Forçar o fechamento pode perder progresso não salvo.",
+                "Forçar fechamento?", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+            if (answer == DialogResult.Yes && ReferenceEquals(active, child)) {
+                Launcher.ForceStop(child);
+                stopRequested = true;
+                status.Text = "Encerrando o LARP…";
+            }
+        } catch (Exception e) {
+            if (ReferenceEquals(active, child)) status.Text = "Não foi possível parar: " + e.Message;
+        } finally { if (ReferenceEquals(active, child)) stop.Enabled = true; }
+    }
+
     private async Task Run(bool preload, bool check)
     {
         if (busy) return;
@@ -244,21 +303,23 @@ internal sealed class LauncherWindow : Form
             var selected = new List<string>();
             foreach (int i in groups.CheckedIndices) selected.Add(Launcher.Groups[i]);
             var info = Launcher.Build(engine, path, (string)output.SelectedItem,
-                half.Enabled && half.Checked, adaptive.Checked, selected, preload, check);
-            busy = true; play.Enabled = warm.Enabled = probe.Enabled = false;
+                half.Enabled && half.Checked, adaptive.Checked, compact.Checked, selected, preload, check);
+            busy = true; stopRequested = false; play.Enabled = warm.Enabled = probe.Enabled = false;
             log.Clear();
             status.Text = check ? "Verificando dispositivo WARP…" : preload ? "Preparando shaders conhecidos…" : "LARP em execução…";
-            int code = await Task.Run(delegate {
-                using (var proc = new Process { StartInfo = info }) {
-                    proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { Record(e.Data); };
-                    proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { Record(e.Data); };
-                    if (!proc.Start()) throw new InvalidOperationException("Não foi possível iniciar o LARP.");
-                    proc.BeginOutputReadLine(); proc.BeginErrorReadLine(); proc.WaitForExit();
-                    return proc.ExitCode;
-                }
-            });
+            int code;
+            using (var proc = new Process { StartInfo = info }) {
+                proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { Record(e.Data); };
+                proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { Record(e.Data); };
+                if (!proc.Start()) throw new InvalidOperationException("Não foi possível iniciar o LARP.");
+                active = proc; stop.Enabled = true;
+                try {
+                    proc.BeginOutputReadLine(); proc.BeginErrorReadLine();
+                    code = await Task.Run(delegate { proc.WaitForExit(); return proc.ExitCode; });
+                } finally { active = null; stop.Enabled = false; }
+            }
             Drain();
-            status.Text = code != 0 ? "O LARP saiu com código " + code + ". Veja o log abaixo." :
+            status.Text = stopRequested ? "Processo encerrado pelo launcher. Confira o log abaixo." : code != 0 ? "O LARP saiu com código " + code + ". Veja o log abaixo." :
                 check ? "Verificação de dispositivo concluída. Isso não confirma gameplay." :
                 preload ? "Processo encerrado. Veja no log se havia shaders conhecidos para preparar." : "Jogo encerrado.";
         } catch (Exception e) { status.Text = e.Message; }
