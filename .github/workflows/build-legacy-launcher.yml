@@ -1,0 +1,68 @@
+name: Windows WARP launcher
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-legacy-launcher.yml']
+permissions:
+  contents: read
+concurrency:
+  group: larpwarp-windows-launcher-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compile and self-test single-file launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          if (!(Test-Path $csc)) { throw 'Windows .NET Framework C# compiler not found.' }
+          New-Item -Type Directory dist | Out-Null
+          & $csc /nologo /codepage:65001 /optimize+ /target:winexe /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /out:dist/LARP-WARP-Launcher.exe tools/legacy-launcher/Launcher.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed.' }
+          $test = Start-Process (Resolve-Path 'dist/LARP-WARP-Launcher.exe') -ArgumentList '--self-test' -Wait -PassThru
+          if ($test.ExitCode -ne 0) { throw "Launcher self-test failed ($($test.ExitCode))." }
+      - name: Upload standalone launcher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LARP-WARP-launcher-only
+          path: |
+            dist/LARP-WARP-Launcher.exe
+            LICENSE
+          if-no-files-found: error
+          retention-days: 14
+      - name: Build LARP and compile replacement shaders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p larp
+          if ($LASTEXITCODE -ne 0) { throw 'LARP compilation failed.' }
+      - name: Package official runtime, engine, and shaders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./tools/prepare-warp.ps1 -LarpExe target/x86_64-pc-windows-msvc/release/larp.exe -Destination LARP-WARP
+          Copy-Item dist/LARP-WARP-Launcher.exe LARP-WARP/
+          Copy-Item target/shader-replace LARP-WARP/shader-replace -Recurse
+          if (!(Get-ChildItem LARP-WARP/shader-replace -Filter *.dxil -Recurse | Select-Object -First 1)) { throw 'No compiled replacements in package.' }
+          Copy-Item LICENSE LARP-WARP/LICENSE.txt
+          Copy-Item docs/warp-probe.md LARP-WARP/Guia.md
+          "Source: https://github.com/mibel10/larpwarp/tree/$env:GITHUB_SHA" | Set-Content LARP-WARP/Fonte.txt
+      - name: Inspect actual Windows WARP capabilities
+        shell: pwsh
+        run: |
+          $env:LARP_WARP = '1'
+          $result = Start-Process (Resolve-Path 'LARP-WARP/larp.exe') -WorkingDirectory (Resolve-Path LARP-WARP) -ArgumentList warp-info -RedirectStandardOutput LARP-WARP/warp-info.txt -RedirectStandardError LARP-WARP/warp-error.txt -Wait -PassThru
+          Get-Content LARP-WARP/warp-info.txt,LARP-WARP/warp-error.txt
+          if ($result.ExitCode -ne 0) { Write-Warning "WARP capability probe failed ($($result.ExitCode)); package is experimental." }
+      - name: Upload complete Windows package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LARP-WARP-Windows-x64
+          path: LARP-WARP/
+          if-no-files-found: error
+          retention-days: 14
