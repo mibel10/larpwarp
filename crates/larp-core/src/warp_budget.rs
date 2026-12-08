@@ -26,7 +26,7 @@ fn for_config(warp: Option<&OsStr>, ram_gib: Option<u64>) -> Option<Budget> {
         // 4 GiB laptop may report 3 here. Treat a failed query conservatively.
         None | Some(0..=4) => Some(Budget {
             pipeline_workers: 1,
-            pipeline_blob_queue_bytes: 32 << 20,
+            pipeline_blob_queue_bytes: 16 << 20,
             storage_workers: 1,
             staging_bytes: 16 << 20,
         }),
@@ -51,7 +51,7 @@ mod tests {
                 let b = for_config(Some(OsStr::new(mode)), ram).unwrap();
                 assert_eq!(
                     (b.pipeline_workers, b.pipeline_blob_queue_bytes, b.storage_workers, b.staging_bytes),
-                    (1, 32 << 20, 1, 16 << 20)
+                    (1, 16 << 20, 1, 16 << 20)
                 );
             }
         }
