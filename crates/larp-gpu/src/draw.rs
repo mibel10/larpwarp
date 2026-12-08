@@ -4702,6 +4702,18 @@ impl State {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
+        if crate::host::timing_run() {
+            // Put identities before long targets/bindings, where the timing
+            // formatter can keep them even when truncating the command.
+            text.push_str(" shaders=[");
+            for (i, stage) in p.stages.iter().enumerate() {
+                if i != 0 {
+                    text.push(',');
+                }
+                text.push_str(&stage.shader.hash);
+            }
+            text.push(']');
+        }
         // What it draws into (a dispatch writes through its views below).
         if !compute {
             let described = |t: usize| {
