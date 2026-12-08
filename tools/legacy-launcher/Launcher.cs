@@ -37,7 +37,8 @@ internal static class Launcher
     {
         if (output != "360p" && output != "540p" && output != "720p")
             throw new ArgumentException("Resolução inválida.");
-        if (half && output != "360p") throw new ArgumentException("180p exige saída em 360p.");
+        if (half && output != "360p" && output != "720p") throw new ArgumentException("A escala de 50% exige saída em 360p ou 720p.");
+        if (half && output == "720p" && compactHud) throw new ArgumentException("Use a interface padrão com a cena em 360p e saída em 720p.");
         var start = new ProcessStartInfo(engine) {
             UseShellExecute = false,
             WorkingDirectory = Path.GetDirectoryName(engine),
@@ -122,6 +123,12 @@ internal static class Launcher
         try { Build(engine, game, "540p", true, true, true, Groups, false, false); return 3; }
         catch (ArgumentException) { }
         if (Build(engine, null, "720p", false, false, false, Groups, false, true).Arguments != "warp-info") return 4;
+        var scaled = Build(engine, game, "720p", true, true, false, new[] {"water"}, false, false);
+        if (scaled.EnvironmentVariables["LARP_RESOLUTION"] != "720p" ||
+            scaled.EnvironmentVariables["LARP_LEGACY_GRAPHICS"] != "water,render-half" ||
+            scaled.EnvironmentVariables["LARP_WARP_HUD_720"] != "0") return 7;
+        try { Build(engine, game, "720p", true, true, true, Groups, false, false); return 8; }
+        catch (ArgumentException) { }
         using (var test = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--self-test-wait") {
             UseShellExecute = false, CreateNoWindow = true
         })) {
@@ -198,16 +205,26 @@ internal sealed class LauncherWindow : Form
         options.Controls.Add(LabelOf("Saída"));
         output.DropDownStyle = ComboBoxStyle.DropDownList;
         output.Items.AddRange(new object[] {"360p", "540p", "720p"});
-        output.SelectedIndex = 0;
+        output.SelectedIndex = 2;
         output.Width = 80;
         options.Controls.Add(output);
-        half.Text = "Cena 3D em ~180p"; half.AutoSize = true; half.Checked = true;
+        half.AutoSize = true; half.Checked = false;
         adaptive.Text = "RAM adaptativa"; adaptive.AutoSize = true; adaptive.Checked = true;
         options.Controls.Add(half);
         options.Controls.Add(adaptive);
-        compact.Text = "Interface leve 720p"; compact.AutoSize = true; compact.Checked = true;
+        compact.Text = "Interface leve 720p (experimental)"; compact.AutoSize = true; compact.Checked = false;
         options.Controls.Add(compact);
-        output.SelectedIndexChanged += delegate { half.Enabled = output.SelectedIndex == 0; };
+        EventHandler updateScene = delegate {
+            bool at720 = output.SelectedIndex == 2;
+            half.Text = at720 ? "Cena 3D em ~360p (experimental)" : "Cena 3D em ~180p (experimental)";
+            half.Enabled = output.SelectedIndex != 1 && (!at720 || !compact.Checked);
+            if (!half.Enabled) half.Checked = false;
+            compact.Enabled = !at720 || !half.Checked;
+        };
+        output.SelectedIndexChanged += updateScene;
+        compact.CheckedChanged += updateScene;
+        half.CheckedChanged += updateScene;
+        updateScene(this, EventArgs.Empty);
         stack.Controls.Add(options);
         stack.Controls.Add(LabelOf("Ajustes gráficos"));
         groups.Dock = DockStyle.Fill; groups.Height = 130; groups.IntegralHeight = false;

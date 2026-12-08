@@ -208,12 +208,30 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
     code
 }
 
+const RETAIL_TEMPORAL_SCALE_RVA: usize = 0x028f_1e7e;
+const RETAIL_TEMPORAL_SCALE_BYTES: [u8; 4] = (2.0f32 / 3.0).to_le_bytes();
+
+/// Change only the temporal scene scale on the verified retail build.
+pub unsafe fn stock_output_half_scene(hash: &str, base: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "half-scale requires the supported retail build (1.0.2.1)");
+    // SAFETY: the caller owns this mapped retail image before its threads start.
+    // patch also verifies the stock bytes before writing anything.
+    unsafe {
+        larp_loader::patch(
+            base + RETAIL_TEMPORAL_SCALE_RVA,
+            &RETAIL_TEMPORAL_SCALE_BYTES,
+            &0.5f32.to_le_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn native_sdr_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32), half_scene: bool) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "custom native SDR output requires the supported retail build (1.0.2.1)");
     let mode = base + 0x0615_c100;
-    let scale = base + 0x028f_1e7e;
+    let scale = base + RETAIL_TEMPORAL_SCALE_RVA;
     let (pool, stock_pool) = if series_s {
         (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
     } else {
@@ -224,7 +242,7 @@ pub unsafe fn native_sdr_output(hash: &str, base: usize, series_s: bool, output:
         let stock_mode = (mode as *const [u8; 16]).read_unaligned();
         anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
             "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
-        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+        let stock_scale = RETAIL_TEMPORAL_SCALE_BYTES;
         anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
         anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
         let copy = base + SETTINGS_COPY as usize;

@@ -202,10 +202,14 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     let resolution = larp_hle::settings::requested_resolution();
     let half_scene = larp_hle::settings::legacy_half_scene();
-    anyhow::ensure!(!half_scene || (resolution == Some((640, 360))
+    anyhow::ensure!(!half_scene || (matches!(resolution, Some((640, 360) | (1280, 720)))
+        && matches!(console, Console::SeriesS)
         && std::env::var("LARP_WARP").as_deref() == Ok("1")
         && std::env::var("LARP_UPSCALER").as_deref() == Ok("off")),
-        "experimental 180p scene requires 360p output, bundled WARP and LARP_UPSCALER=off");
+        "experimental half-scale requires 360p or 720p output, Series S, bundled WARP, and LARP_UPSCALER=off");
+    anyhow::ensure!(!half_scene || resolution != Some((1280, 720)) || (!compact_hud
+        && !larp_hle::modules::d3d12x::virtual_hud()),
+        "experimental half-scale at 720p requires the standard HUD");
     anyhow::ensure!(!compact_hud || matches!(resolution, Some((640, 360) | (960, 540) | (1280, 720))),
         "compact HUD requires explicit 360p, 540p or 720p output");
     if let Some(res) = resolution {
@@ -235,6 +239,12 @@ pub fn run(
                 println!("resolution     experimental half-scale (requested 320x180 scene; 640x360 output)");
             }
         } else {
+            if half_scene {
+                // Leave the working 720p output selection and standard HUD alone.
+                // SAFETY: the retail executable is mapped and no title thread has started.
+                unsafe { crate::hooks::stock_output_half_scene(&hash, image.base())? };
+                println!("resolution     experimental half-scale (requested 640x360 scene; 1280x720 output)");
+            }
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
     } else if matches!(console, Console::SeriesS) {
