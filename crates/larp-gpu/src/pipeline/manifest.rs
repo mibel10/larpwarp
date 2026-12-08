@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 17] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -57,6 +57,8 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
+    "LARP_WARP_STAGED_MENU",
+    "LARP_WARP_HDD_BATCH",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
@@ -599,6 +601,7 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+            "LARP_WARP_STAGED_MENU", "LARP_WARP_HDD_BATCH",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];

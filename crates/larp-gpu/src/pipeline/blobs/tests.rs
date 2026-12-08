@@ -539,3 +539,51 @@ fn frame_thread_skips_disk_save_when_the_writer_is_full() {
     await_persistence(&store, BLOB_A);
     assert_eq!(budget.usage().skipped_for_frame, 1);
 }
+
+#[test]
+fn hdd_batch_sorts_paths_without_crossing_checkpoints_or_reordering_replacements() {
+    let make = |name: &str, replace| Job::Entry {
+        dir: PathBuf::from("cache"),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        name: name.to_owned(),
+        blob: Arc::from([1u8]),
+        replace,
+        permit: None,
+    };
+    let (send, recv) = channel();
+    send.send(make("aa-first", false)).unwrap();
+    send.send(make("bb-second", true)).unwrap();
+    send.send(Job::Created).unwrap();
+    send.send(make("00-following", false)).unwrap();
+    let mut batch = Vec::new();
+    let mut next = None;
+    take_batch(make("bb-second", false), &mut next, &recv, &mut batch);
+    assert_eq!(batch.iter().filter_map(|j| j.cache_key().map(|(_, name)| name)).collect::<Vec<_>>(),
+        vec!["aa-first", "bb-second", "bb-second"]);
+    assert!(matches!(&batch[1], Job::Entry { replace: false, .. }));
+    assert!(matches!(&batch[2], Job::Entry { replace: true, .. }));
+    assert!(matches!(next.take(), Some(Job::Created)));
+    assert!(matches!(recv.try_recv(), Ok(Job::Entry { name, .. }) if name == "00-following"));
+}
+
+#[test]
+fn hdd_batch_never_waits_or_exceeds_the_bound() {
+    let make = || Job::Entry {
+        dir: PathBuf::from("cache"),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        name: "00".to_owned(),
+        blob: Arc::from([1u8]),
+        replace: false,
+        permit: None,
+    };
+    let (send, recv) = channel();
+    let mut batch = Vec::new();
+    let mut next = None;
+    take_batch(make(), &mut next, &recv, &mut batch);
+    assert_eq!(batch.len(), 1);
+    batch.clear();
+    for _ in 0..HDD_BATCH_LIMIT { send.send(make()).unwrap(); }
+    take_batch(make(), &mut next, &recv, &mut batch);
+    assert_eq!(batch.len(), HDD_BATCH_LIMIT);
+    assert!(recv.try_recv().is_ok());
+}

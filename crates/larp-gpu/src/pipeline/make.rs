@@ -38,6 +38,32 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[path = "startup_admission.rs"]
+mod startup_admission;
+
+// Latest first-use frame during the menu hold, plus one so 0 means unseen.
+static MENU_LAST_FIRST_USE: AtomicU64 = AtomicU64::new(0);
+type PipelineSample = (Instant, Arc<Pending>);
+static ACTIVE_WARP_PIPELINES: Mutex<[Option<PipelineSample>; 32]> =
+    Mutex::new([const { None }; 32]);
+
+fn bundled_warp() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled")))
+}
+
+fn staged_menu() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| bundled_warp()
+        && larp_core::switch::on("LARP_WARP_STAGED_MENU")
+        && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
+}
+
+fn active_pipeline() -> Option<PipelineSample> {
+    ACTIVE_WARP_PIPELINES.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().flatten().min_by_key(|(began, _)| *began).cloned()
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -631,6 +657,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        if staged_menu() && holding_input() {
+            MENU_LAST_FIRST_USE.fetch_max(frame.saturating_add(1), Ordering::Relaxed);
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -1636,9 +1665,17 @@ fn progress() {
         let began = Instant::now();
         let mut last_commit_sample = began;
         let mut commit_warning_active = false;
+        let mut previous_finished = FINISHED.load(Ordering::Relaxed);
+        let mut last_progress = began;
+        let early_menu = staged_menu();
         let low_ram_warp = larp_core::warp_budget::from_environment(total_ram_gib()).is_some();
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let current_finished = FINISHED.load(Ordering::Relaxed);
+            if current_finished != previous_finished {
+                previous_finished = current_finished;
+                last_progress = Instant::now();
+            }
             let sample_warp = low_ram_warp && WAITING.load(Ordering::Relaxed) > 0;
             if (sample_warp || keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
@@ -1647,8 +1684,13 @@ fn progress() {
                 let commit = SystemCommit::sample();
                 if sample_warp {
                     let writer = super::blobs::writer_usage().unwrap_or_default();
+                    let active = active_pipeline();
                     tracing::info!(
                         elapsed_ms = began.elapsed().as_millis() as u64,
+                        ms_since_progress = last_progress.elapsed().as_millis() as u64,
+                        active_pipeline = ?active.as_ref().map(|(_, p)| p.key.as_str()),
+                        active_kind = ?active.as_ref().map(|(_, p)| if p.computes() { "compute" } else { "graphics" }),
+                        active_ms = ?active.as_ref().map(|(since, _)| since.elapsed().as_millis() as u64),
                         waiting = WAITING.load(Ordering::Relaxed),
                         finished = FINISHED.load(Ordering::Relaxed),
                         compiled = super::blobs::MADE.load(Ordering::Relaxed),
@@ -1685,7 +1727,19 @@ fn progress() {
             let skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed).saturating_sub(batch_skipped_from);
             let cached = loaded + skipped;
             let loading_cache = cached > 0 && cached >= compiled;
-            let hold = HOLD.load(Ordering::Relaxed);
+            let mut hold = HOLD.load(Ordering::Relaxed);
+            if early_menu && hold && startup_admission::release_menu(
+                waiting,
+                LISTED_QUEUED.load(Ordering::Relaxed),
+                began.elapsed(),
+                crate::frame::current(),
+                MENU_LAST_FIRST_USE.load(Ordering::Relaxed),
+            ) {
+                note_hold_ended();
+                HOLD.store(false, Ordering::Relaxed);
+                hold = false;
+                tracing::info!(waiting, "WARP staged menu: releasing input; remaining pipelines compile in background");
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -2119,6 +2173,11 @@ fn workers() -> bool {
                             set_own_thread_priority(normal);
                         });
                         let began = Instant::now();
+                        let sample_warp = bundled_warp();
+                        if sample_warp {
+                            ACTIVE_WARP_PIPELINES.lock().unwrap_or_else(|e| e.into_inner())[i] =
+                                Some((began, p.clone()));
+                        }
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
                             // Cleared however `make` ends: no stale maker
@@ -2127,6 +2186,9 @@ fn workers() -> bool {
                             p.make();
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if sample_warp {
+                            ACTIVE_WARP_PIPELINES.lock().unwrap_or_else(|e| e.into_inner())[i] = None;
+                        }
                         // Raised by a waiter: only the worker sets itself
                         // back, at its next pipeline ([`after_made`]).
                         raised = after_made(lock, mark, raised);

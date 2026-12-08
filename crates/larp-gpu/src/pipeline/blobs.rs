@@ -905,6 +905,36 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
+const HDD_BATCH_LIMIT: usize = 16;
+
+impl Job {
+    fn cache_key(&self) -> Option<(&Path, &str)> {
+        match self {
+            Self::Entry { dir, name, .. } => Some((dir.as_path(), name.as_str())),
+            Self::Created => None,
+        }
+    }
+}
+
+// Reorder only ready entries, never waiting to fill a batch. Keep the
+// original ordering of identical paths and never cross a catalog checkpoint.
+fn take_batch(first: Job, next: &mut Option<Job>, jobs: &std::sync::mpsc::Receiver<Job>, batch: &mut Vec<Job>) {
+    batch.push(first);
+    if batch[0].cache_key().is_some() {
+        while batch.len() < HDD_BATCH_LIMIT {
+            match jobs.try_recv() {
+                Ok(job @ Job::Entry { .. }) => batch.push(job),
+                Ok(job @ Job::Created) => {
+                    *next = Some(job);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        batch.sort_by(|a, b| a.cache_key().cmp(&b.cache_key()));
+    }
+}
+
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
@@ -917,17 +947,25 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace, permit } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
-                        drop(blob);
-                        drop(permit);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+            let hdd = larp_core::switch::on("LARP_WARP_HDD_BATCH")
+                && matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled"));
+            let mut batch = Vec::with_capacity(if hdd { HDD_BATCH_LIMIT } else { 1 });
+            let mut next = None;
+            while let Some(job) = next.take().or_else(|| jobs.recv().ok()) {
+                if hdd { take_batch(job, &mut next, &jobs, &mut batch); }
+                else { batch.push(job); }
+                for job in batch.drain(..) {
+                    match job {
+                        Job::Entry { dir, pending, name, blob, replace, permit } => {
+                            write(&dir, &name, &blob, replace);
+                            forget(&pending, &name, &blob);
+                            drop(blob);
+                            drop(permit);
+                        }
+                        Job::Created => {
+                            save_created();
+                            say("a save of the list");
+                        }
                     }
                 }
             }
