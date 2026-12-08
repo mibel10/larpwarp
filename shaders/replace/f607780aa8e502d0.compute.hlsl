@@ -52,9 +52,13 @@ cbuffer _36_38 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
+#ifndef LARP_WARP_SHADOW_MISS
 uniform RaytracingAccelerationStructure _31 : register(t248, space1);
+#endif
 // The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
+#ifndef LARP_WARP_SHADOW_MISS
 uniform RaytracingAccelerationStructure _32 : register(t249, space1);
+#endif
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -70,8 +74,12 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _42[512];
+#ifndef LARP_WARP_SHADOW_MISS
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _619;
+#endif
+#ifndef LARP_WARP_SHADOW_MISS
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> _715;
+#endif
 
 void comp_main()
 {
@@ -214,6 +222,10 @@ void comp_main()
         bool _626;
         if (((((((0.0f <= _570) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_432) || isnan(_432)))) && (!(isnan(_434) || isnan(_434)))) && (!(isnan(_581) || isnan(_581)))) && (!(isnan(_580) || isnan(_580)))) && (!(isnan(_582) || isnan(_582))))
         {
+#ifdef LARP_WARP_SHADOW_MISS
+            // Keep the pass's own no-occluder branch and writes.
+            _626 = false;
+#else
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
             // Site 1 (console entry 0x438): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
             _619.TraceRayInline(_31, 5u, 64u, _2ident);
@@ -224,6 +236,7 @@ void comp_main()
             } while (_623);
             uint _624 = _619.CommittedStatus();
             _626 = _624 == 1u;
+#endif
         }
         else
         {
@@ -261,6 +274,10 @@ void comp_main()
             bool _722;
             if (((((((0.0f <= _630) && (!(isnan(_676) || isnan(_676)))) && (!(isnan(_678) || isnan(_678)))) && (!(isnan(_680) || isnan(_680)))) && (!(isnan(_682) || isnan(_682)))) && (!(isnan(_683) || isnan(_683)))) && (!(isnan(_681) || isnan(_681))))
             {
+#ifdef LARP_WARP_SHADOW_MISS
+                // Keep the pass's own no-occluder branch and writes.
+                _722 = false;
+#else
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
                 // Site 2 (console entry 0xc30): structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, mask 0x40.
                 _715.TraceRayInline(_32, 37u, 64u, _3ident);
@@ -271,6 +288,7 @@ void comp_main()
                 } while (_719);
                 uint _720 = _715.CommittedStatus();
                 _722 = _720 == 1u;
+#endif
             }
             else
             {

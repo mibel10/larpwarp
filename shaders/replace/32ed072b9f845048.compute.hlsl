@@ -44,7 +44,9 @@ cbuffer _36_38 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 8; site 1).
+#ifndef LARP_WARP_SHADOW_MISS
 uniform RaytracingAccelerationStructure _32 : register(t248, space1);
+#endif
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -59,7 +61,9 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
+#ifndef LARP_WARP_SHADOW_MISS
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _241;
+#endif
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -116,6 +120,11 @@ void comp_main()
         float _253;
         if (((((((0.0f <= _157) && (!(isnan(_146) || isnan(_146)))) && (!(isnan(_147) || isnan(_147)))) && (!(isnan(_148) || isnan(_148)))) && (!(isnan(_205) || isnan(_205)))) && (!(isnan(_206) || isnan(_206)))) && (!(isnan(_207) || isnan(_207))))
         {
+#ifdef LARP_WARP_SHADOW_MISS
+            // The existing miss writes the largest finite distance to the output.
+            _251 = false;
+            _253 = _157;
+#else
             RayDesc _1ident = {float3(_146, _147, _148), 0.0f, float3(_205, _206, _207), _157};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.
             _241.TraceRayInline(_32, 17u, 213u, _1ident);
@@ -128,6 +137,7 @@ void comp_main()
             float _250 = _241.CommittedRayT();
             _251 = _248 == 1u;
             _253 = _250;
+#endif
         }
         else
         {
