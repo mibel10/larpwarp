@@ -242,9 +242,20 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+fn warp_budget() -> Option<larp_core::warp_budget::Budget> {
+    static BUDGET: OnceLock<Option<larp_core::warp_budget::Budget>> = OnceLock::new();
+    *BUDGET.get_or_init(|| larp_core::warp_budget::from_environment(total_ram_gib()))
+}
+
+fn effective_staging(requested: u64) -> u64 {
+    staging_override().unwrap_or_else(|| {
+        warp_budget().map_or(requested, |b| requested.min(b.staging_bytes))
+    })
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = effective_staging(u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -592,7 +603,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: effective_staging(STAGING),
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -607,6 +618,8 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let budget = warp_budget();
+        let default_workers = budget.map_or(default_workers, |b| default_workers.min(b.storage_workers));
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -621,7 +634,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(workers = started, warp_low_ram = budget.is_some(), "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });

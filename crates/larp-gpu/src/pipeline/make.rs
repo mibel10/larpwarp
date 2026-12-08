@@ -1958,11 +1958,13 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+    let budget = larp_core::warp_budget::from_environment(ram_gib);
+    let (workers, while_held) = match (asked, budget) {
+        (Some(n), _) => (n, n),
+        (None, Some(b)) => (default.min(b.pipeline_workers), hold_workers_for(logical, ram_gib).min(b.pipeline_workers)),
+        (None, None) => (default, hold_workers_for(logical, ram_gib)),
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, warp_low_ram = budget.is_some(), "host pipeline workers: started");
     (workers, while_held)
 }
 

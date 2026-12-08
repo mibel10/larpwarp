@@ -25,3 +25,25 @@ Clear `LARP_WARP` to go back to automatic hardware selection.
 
 Packages: [WARP 1.0.23](https://www.nuget.org/packages/Microsoft.Direct3D.WARP/1.0.23)
 and [Agility 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0).
+
+## Perfil leve para WARP e pouca RAM
+
+Com WARP ativo, a até 4 GiB o LARP usa por padrão um worker de compilação,
+um de descompressão e até 16 MiB de staging concorrente. De 5 a 8 GiB os
+dois grupos têm até dois workers e até 32 MiB de staging. Sem WARP ou acima
+de 8 GiB, mantêm-se os padrões originais. Ajustes explícitos
+`LARP_PRELOAD_THREADS`, `LARP_DSTORAGE_WORKERS` e `LARP_DSTORAGE_STAGING_MB`
+continuam valendo. Uma leitura individual maior que o limite pode rodar
+sozinha, como antes; o limite de staging não é um limite de RAM do jogo.
+A primeira compilação pode demorar mais em troca de menor pressão na memória.
+
+Depois de o probe passar, use o pacote completo do LARP com o executável
+compilado e os recursos do jogo que você já tem localmente:
+
+```powershell
+.\tools\Iniciar-WARP-Leve.ps1 -LarpExe "C:\Larp\bin\larp.exe" -JogoExe "C:\Jogo\game_scarlett_master.exe"
+```
+
+O script seleciona Series S, saída 720p, dois níveis a menos nas texturas
+transmitidas e desliga a geração de quadros. Não promete resolução interna
+de 720p, aumento de FPS nem funcionamento do jogo. O modo normal não muda.
