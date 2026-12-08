@@ -66,7 +66,9 @@ cbuffer _35_37 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
+#ifndef LARP_WARP_SHADOW_MISS
 uniform RaytracingAccelerationStructure _31 : register(t248, space1);
+#endif
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -82,7 +84,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _41[512];
+#ifndef LARP_WARP_SHADOW_MISS
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _531;
+#endif
 
 void comp_main()
 {
@@ -189,6 +193,10 @@ void comp_main()
         bool _538;
         if (((((((0.0f <= _455) && (!(isnan(_497) || isnan(_497)))) && (!(isnan(_495) || isnan(_495)))) && (!(isnan(_496) || isnan(_496)))) && (!(isnan(_352) || isnan(_352)))) && (!(isnan(_492) || isnan(_492)))) && (!(isnan(_351) || isnan(_351))))
         {
+#ifdef LARP_WARP_SHADOW_MISS
+            // The native miss writes 0.5 to the same probe and cascade row.
+            _538 = false;
+#else
             RayDesc _1ident = {float3(_497, _495, _496), 0.0f, float3(_352, _492, _351), _455};
             // Site 1 (console entry 0x3c8): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
             _531.TraceRayInline(_31, 5u, 64u, _1ident);
@@ -199,6 +207,7 @@ void comp_main()
             } while (_535);
             uint _536 = _531.CommittedStatus();
             _538 = _536 == 1u;
+#endif
         }
         else
         {

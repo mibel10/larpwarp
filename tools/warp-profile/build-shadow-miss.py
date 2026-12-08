@@ -8,6 +8,7 @@ import struct
 PASSES = {
     "07c93bfb77fecebb.compute": ("(?:rawBufferStore|bufferStore)", "textureStore"),
     "32ed072b9f845048.compute": ("(?:rawBufferStore|bufferStore)",),
+    "5f13c9550dc4ab39.compute": ("bufferStore",),
     "f607780aa8e502d0.compute": ("bufferStore",),
 }
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,6 +81,12 @@ def compile_pass(dxc, output, name, stores):
                             str(source), "-Fo", str(temporary)], check=True)
             asm = subprocess.check_output([dxc, "-dumpbin", str(temporary)], text=True)
             check(asm, stores)
+            if name == "5f13c9550dc4ab39.compute":
+                writes = re.findall(r"call void @dx\.op\.bufferStore\.f32\([^\n]+", asm)
+                if len(writes) != 1 or not re.search(
+                    r"(?:float 5\.000000e-01, ){4}i8 15\)", writes[0]
+                ):
+                    raise ValueError("Near irradiance does not store float4(0.5) with all channels enabled")
             check_container(temporary.read_bytes())
             temporary.replace(target)
             print(f"{slots}: validated {target}")

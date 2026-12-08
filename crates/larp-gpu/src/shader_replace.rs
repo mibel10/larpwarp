@@ -314,6 +314,8 @@ fn warp_shadow_miss() -> bool {
         && matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled" | "system"))
 }
 
+const RASTER_IRRADIANCE_NEAR: &str = "5f13c9550dc4ab39";
+
 fn apply_shadow_miss(
     dir: &Path,
     files: &mut HashMap<(String, &'static str), File>,
@@ -321,14 +323,25 @@ fn apply_shadow_miss(
     raster: bool,
 ) -> Result<[u8; 32], String> {
     let pilot_dir = dir.join("warp-shadow-miss");
-    let hashes = ["07c93bfb77fecebb", "32ed072b9f845048", "f607780aa8e502d0"];
+    let hashes = [
+        "07c93bfb77fecebb",
+        "32ed072b9f845048",
+        "f607780aa8e502d0",
+        RASTER_IRRADIANCE_NEAR,
+    ];
     let mut identity = blake3::Hasher::new();
     identity.update(if raster { b"warp-raster-checkpoint-v1" } else { b"warp-shadow-miss-v1" });
     identity.update(normal_identity);
     for &hash in &hashes[..if raster { hashes.len() } else { 1 }] {
         let key = (hash.to_owned(), "compute");
         let base = files.get(&key).ok_or_else(|| format!("WARP raster: original pass {hash} missing"))?;
-        let interface = base.interface.clone();
+        let interface = if hash == RASTER_IRRADIANCE_NEAR {
+            // Replacement reads tables at dwords 4/5, a count selector at 6
+            // and the split-dispatch group base at 12. No sampler or stride table.
+            Some(Interface { group_base: Some(12), ..Interface::default() })
+        } else {
+            base.interface.clone()
+        };
         if hash == hashes[0] && interface.is_none() {
             return Err(format!("WARP raster: original interface for {hash} missing"));
         }
@@ -1219,6 +1232,12 @@ pub fn untranslated(hash: &str, stage: &str) {
     );
 }
 
+fn near_irradiance_layout(user: &[UserData]) -> bool {
+    [(4, 0), (5, 1)].into_iter().all(|(index, slot)| {
+        user.iter().any(|u| u.index == index && u.slot == slot && u.root == RootType::Table && u.dword == 0)
+    }) && user.iter().any(|u| u.index == 6 && u.root == RootType::Constants)
+}
+
 /// For program `hash` of `stage`, which does not translate, the interface
 /// its replacement's `.interface` file asks for, if the folder has both: what
 /// [`apply`] then puts the replacement in. Made from the console layout
@@ -1287,6 +1306,9 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
             RootType::ImmediateSampler | RootType::ResourceHeap | RootType::SamplerHeap => {}
             RootType::Other(n) => return refuse(format!("a layout parameter of kind {n}")),
         }
+    }
+    if hash == RASTER_IRRADIANCE_NEAR && larp_shader::emit::warp_raster() && !near_irradiance_layout(&host.user_data) {
+        return refuse("expected irradiance tables at dwords 4/5 and a constant at 6".into());
     }
     let views_in_tables =
         native.used.iter().any(|u| u.root == RootType::Table && !matches!(u.kind, ResourceType::Sampler));
