@@ -731,7 +731,13 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
-    let host = make::Pending::new(shaders.clone(), graphics);
+    let host = match graphics {
+        Some(graphics) if make::bundled_warp() => {
+            let (state, described) = record.live_graphics(graphics);
+            make::Pending::new_described(shaders.clone(), Some(state), &described)
+        }
+        graphics => make::Pending::new(shaders.clone(), graphics),
+    };
     let builder = of_builder(&shaders);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.

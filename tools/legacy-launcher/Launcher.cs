@@ -35,7 +35,7 @@ internal static class Launcher
     internal static ProcessStartInfo Build(string engine, string game, string output, bool half,
                                           bool adaptive, bool compactHud, IEnumerable<string> selected, bool preload, bool probe,
                                           bool stockThreads = false, bool textureCache = false, bool copyMemo = false, bool reuseRt = false,
-                                          bool stagedMenu = false, bool hddBatch = true)
+                                          bool stagedMenu = false, bool hddBatch = true, bool avoidHistory = false)
     {
         if (output != "360p" && output != "540p" && output != "720p")
             throw new ArgumentException("Resolução inválida.");
@@ -69,6 +69,7 @@ internal static class Launcher
         env["LARP_PRELOAD_THREADS"] = "1";
         env["LARP_WARP_STAGED_MENU"] = stagedMenu && !preload ? "1" : "0";
         env["LARP_WARP_HDD_BATCH"] = hddBatch ? "1" : "0";
+        env["LARP_WARP_NO_HISTORY_WARMUP"] = avoidHistory && !preload ? "1" : "0";
         if (stockThreads) env["LARP_SUBRENDER_WORKERS"] = "5";
         else env.Remove("LARP_SUBRENDER_WORKERS");
         env["LARP_TEXTURE_AT_CACHE"] = textureCache ? "1" : "0";
@@ -155,6 +156,10 @@ internal static class Launcher
             staged.EnvironmentVariables["LARP_WARP_HDD_BATCH"] != "1" ||
             fullWarm.EnvironmentVariables["LARP_WARP_STAGED_MENU"] != "0" ||
             fullWarm.EnvironmentVariables["LARP_WARP_HDD_BATCH"] != "0") return 11;
+        var lean = Build(engine, game, "720p", false, true, false, Groups, false, false, avoidHistory: true);
+        var warmLean = Build(engine, game, "720p", false, true, false, Groups, true, false, avoidHistory: true);
+        if (lean.EnvironmentVariables["LARP_WARP_NO_HISTORY_WARMUP"] != "1" ||
+            warmLean.EnvironmentVariables["LARP_WARP_NO_HISTORY_WARMUP"] != "0") return 12;
         using (var test = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--self-test-wait") {
             UseShellExecute = false, CreateNoWindow = true
         })) {
@@ -180,6 +185,7 @@ internal sealed class LauncherWindow : Form
     private readonly CheckBox reuseRt = new CheckBox();
     private readonly CheckBox stagedMenu = new CheckBox();
     private readonly CheckBox hddBatch = new CheckBox();
+    private readonly CheckBox avoidHistory = new CheckBox();
     private readonly CheckedListBox groups = new CheckedListBox();
     private readonly Button play = new Button();
     private readonly Button warm = new Button();
@@ -279,7 +285,8 @@ internal sealed class LauncherWindow : Form
         stagedMenu.Text = "Menu em etapas (experimental)";
         hddBatch.Text = "Agrupar escritas no HD";
         hddBatch.Checked = true;
-        foreach (CheckBox option in new[] {stagedMenu, hddBatch}) {
+        avoidHistory.Text = "Poupar RAM: nao reaquecer historico";
+        foreach (CheckBox option in new[] {stagedMenu, hddBatch, avoidHistory}) {
             option.AutoSize = true;
             loading.Controls.Add(option);
         }
@@ -373,7 +380,7 @@ internal sealed class LauncherWindow : Form
             foreach (int i in groups.CheckedIndices) selected.Add(Launcher.Groups[i]);
             var info = Launcher.Build(engine, path, (string)output.SelectedItem,
                 half.Enabled && half.Checked, adaptive.Checked, compact.Checked, selected, preload, check,
-                stockThreads.Checked, textureCache.Checked, copyMemo.Checked, reuseRt.Checked, stagedMenu.Checked, hddBatch.Checked);
+                stockThreads.Checked, textureCache.Checked, copyMemo.Checked, reuseRt.Checked, stagedMenu.Checked, hddBatch.Checked, avoidHistory.Checked);
             busy = true; stopRequested = false; play.Enabled = warm.Enabled = probe.Enabled = false;
             log.Clear();
             status.Text = check ? "Verificando dispositivo WARP…" : preload ? "Preparando shaders conhecidos…" : "LARP em execução…";

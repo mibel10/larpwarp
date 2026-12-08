@@ -47,7 +47,7 @@ type PipelineSample = (Instant, Arc<Pending>);
 static ACTIVE_WARP_PIPELINES: Mutex<[Option<PipelineSample>; 32]> =
     Mutex::new([const { None }; 32]);
 
-fn bundled_warp() -> bool {
+pub(super) fn bundled_warp() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
     *ACTIVE.get_or_init(|| matches!(std::env::var("LARP_WARP").as_deref(), Ok("1" | "bundled")))
 }
@@ -1483,6 +1483,16 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        if bundled_warp()
+            && larp_core::switch::on("LARP_WARP_NO_HISTORY_WARMUP")
+            && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+        {
+            // The normal creation and draw paths still queue every pipeline
+            // the running title needs. Only the historical prewarm is skipped.
+            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            tracing::info!("WARP low-memory mode: compiling this run's pipelines without catalog prewarm");
+            return;
+        }
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs

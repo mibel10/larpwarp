@@ -22,11 +22,20 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let compact_hud = larp_gpu::hud_layout::compact_hud();
+    let virtual_hud = larp_hle::modules::d3d12x::virtual_hud();
+    let (prepared, original) = if compact_hud || virtual_hud {
+        // The experimental HUD compares the original bytes at patch sites.
+        (larp_loader::prepare(&original)?, Some(original))
+    } else {
+        let bytes = original.len();
+        let prepared = larp_loader::prepare_owned(original)?;
+        tracing::info!(bytes, "image loading: reused file buffer rather than copying");
+        (prepared, None)
+    };
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
-    let compact_hud = larp_gpu::hud_layout::compact_hud();
     if compact_hud {
         // Reject an unsupported executable before mapping, building caches
         // or loading game DLLs. The installer validates every patch too.
@@ -208,7 +217,7 @@ pub fn run(
         && std::env::var("LARP_UPSCALER").as_deref() == Ok("off")),
         "experimental half-scale requires 360p or 720p output, Series S, bundled WARP, and LARP_UPSCALER=off");
     anyhow::ensure!(!half_scene || resolution != Some((1280, 720)) || (!compact_hud
-        && !larp_hle::modules::d3d12x::virtual_hud()),
+        && !virtual_hud),
         "experimental half-scale at 720p requires the standard HUD");
     anyhow::ensure!(!compact_hud || matches!(resolution, Some((640, 360) | (960, 540) | (1280, 720))),
         "compact HUD requires explicit 360p, 540p or 720p output");
@@ -218,15 +227,15 @@ pub fn run(
         if compact_hud || low_output || matches!(res, (3440, 1440) | (5120, 1440)) {
             let legacy = if compact_hud {
                 let stage = larp_gpu::hud_layout::COMPACT_SIZE;
-                crate::hud_virtual::install_fixed(image.base(), &hash, &original, stage)?;
+                crate::hud_virtual::install_fixed(image.base(), &hash, original.as_deref().context("missing original HUD image")?, stage)?;
                 println!("hud            fixed 1280x720; UI pool {} MiB", crate::hooks::ui_pool_bytes_for_layout(stage, res) >> 20);
                 stage
-            } else if larp_hle::modules::d3d12x::virtual_hud() {
+            } else if virtual_hud {
                 anyhow::ensure!(!low_output, "360p and 540p require the legacy HUD layout");
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                crate::hud_virtual::install(image.base(), &hash, original.as_deref().context("missing original HUD image")?, res)?;
                 size
             } else {
                 (3840, 2160)

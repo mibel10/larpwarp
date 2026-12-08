@@ -98,7 +98,6 @@ impl Record {
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
-        let mut data = Vec::new();
         if kind == INPUT_LAYOUT {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
@@ -108,11 +107,15 @@ impl Record {
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
-                data.extend_from_slice(&layout.NumElements.to_le_bytes());
+                let length_at = state.len() + 4;
+                state.extend_from_slice(&kind.to_le_bytes());
+                state.extend_from_slice(&0u32.to_le_bytes());
+                let data_start = state.len();
+                state.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
-                    data.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                    data.extend_from_slice(name);
+                    state.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    state.extend_from_slice(name);
                     for field in [
                         e.SemanticIndex,
                         e.Format.0 as u32,
@@ -121,21 +124,52 @@ impl Record {
                         e.InputSlotClass.0 as u32,
                         e.InstanceDataStepRate,
                     ] {
-                        data.extend_from_slice(&field.to_le_bytes());
+                        state.extend_from_slice(&field.to_le_bytes());
                     }
                 }
+                let data_len = (state.len() - data_start) as u32;
+                state[length_at..length_at + 4].copy_from_slice(&data_len.to_le_bytes());
             }
         } else {
             // SAFETY: the caller's subobject; its data begins at +4.
-            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
+            let data = unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) };
+            state.extend_from_slice(&kind.to_le_bytes());
+            state.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            state.extend_from_slice(data);
         }
-        state.extend_from_slice(&kind.to_le_bytes());
-        state.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        state.extend_from_slice(&data);
+    }
+
+    /// Exact canonical bytes already saved by the catalog, without borrowed
+    /// pointers. Reuse common live state and its disk-key description.
+    pub(super) fn live_graphics(&self, state: Arc<GraphicsState>) -> (Arc<GraphicsState>, Arc<str>) {
+        type Shared = (Arc<GraphicsState>, Arc<str>);
+        const MAX_ENTRIES: usize = 512;
+        static POOL: std::sync::LazyLock<std::sync::RwLock<HashMap<Vec<u8>, Shared>>> =
+            std::sync::LazyLock::new(Default::default);
+        let Some(key) = self.state.as_deref().filter(|k| k.len() <= 2048) else {
+            let desc = Arc::from(state.describe());
+            return (state, desc);
+        };
+        if let Some(ready) = POOL.read().unwrap_or_else(|e| e.into_inner()).get(key) {
+            return ready.clone();
+        }
+        let desc: Arc<str> = Arc::from(state.describe());
+        if desc.len() > 8192 {
+            return (state, desc);
+        }
+        let mut pool = POOL.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ready) = pool.get(key) {
+            return ready.clone();
+        }
+        if pool.len() < MAX_ENTRIES {
+            pool.insert(key.to_vec(), (state.clone(), desc.clone()));
+        }
+        (state, desc)
     }
 
     fn body(&self) -> Vec<u8> {
-        let mut body = vec![self.count];
+        let mut body = Vec::with_capacity(2 + self.shaders.len() + self.state.as_ref().map_or(0, Vec::len));
+        body.push(self.count);
         body.extend_from_slice(&self.shaders);
         body.push(u8::from(self.state.is_some()));
         body.extend_from_slice(self.state.as_deref().unwrap_or_default());
@@ -1098,6 +1132,27 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_record_shares_equivalent_graphics_without_changing_description() {
+        let record = Record::new(true);
+        let original = Arc::new(GraphicsState::default());
+        let expected = original.describe();
+        let (first, a) = record.live_graphics(original);
+        let (again, b) = record.live_graphics(Arc::new(GraphicsState::default()));
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.as_ref(), expected);
+    }
+
+    #[test]
+    fn small_graphics_subobject_keeps_its_catalog_bytes() {
+        let sample_mask = [9u32, 0x12345678];
+        let mut record = Record::new(true);
+        // SAFETY: this is a live eight-byte sample-mask subobject.
+        unsafe { record.subobject(9, sample_mask.as_ptr().cast(), 8); }
+        assert_eq!(record.body(), [0, 1, 9, 0, 0, 0, 4, 0, 0, 0, 0x78, 0x56, 0x34, 0x12]);
+    }
 
     #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
