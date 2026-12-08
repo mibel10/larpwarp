@@ -1,0 +1,3 @@
+Source: https://github.com/larpcity/larp/tree/447b9cb12d82df989f1f4181709ff635d5ddc605
+Upstream automation workflows were not imported.
+This snapshot includes the optional Windows WARP patch. See docs/warp-probe.md.
